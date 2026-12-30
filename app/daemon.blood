@@ -1488,7 +1488,13 @@ priv fn spawn_lead_turn_child(
     prompt_text: str,
     target: LeadReplyTarget,
 ) -> Option<ActiveLeadChild> needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    let self_exe: str = std.sys.Env.arg(0u64) ?? "vein"
+    let self_exe: str = match std.sys.Env.arg0_bytes() {
+        .Some(b) => {
+            let s: str = std.text.from_utf8_lossy(b.view_of())
+            if !s.is_empty() { s } else { "vein" }
+        },
+        .None => "vein",
+    }
     let cmd: std.sys.Command = std.sys.command(self_exe)
     std.sys.arg(mut cmd, "_lead-turn")
     std.sys.arg(mut cmd, "--config")

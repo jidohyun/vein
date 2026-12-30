@@ -1,0 +1,670 @@
+namespace vein_harness
+
+/// Substitution variables for declarative CLI/NDJSON argument templates.
+@derive(std.Eq, std.Show)
+pub struct TemplateVars {
+    pub prompt: str,
+    pub session_id: str = "",
+    pub session_dir: str = "",
+    pub model: str = "",
+    pub sandbox: str = "",
+    pub cwd: str = "",
+}
+
+/// Expands `{{prompt}}`, `{{session_id}}`, `{{session_dir}}`, `{{model}}`, `{{sandbox}}`, and `{{cwd}}`
+/// directly in argv tokens without shell interpolation.
+pub fn expand_template_arg(arg: str, vars: TemplateVars) -> str {
+    let out: str = arg.replace("{{prompt}}", vars.prompt)
+    out = out.replace("{{session_id}}", vars.session_id)
+    out = out.replace("{{session_dir}}", vars.session_dir)
+    out = out.replace("{{model}}", vars.model)
+    out = out.replace("{{sandbox}}", vars.sandbox)
+    out = out.replace("{{cwd}}", vars.cwd)
+    out
+}
+
+/// Expands every argument in `template_args` using `vars`.
+pub fn expand_args(template_args: [str], vars: TemplateVars) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(template_args.len())
+    for i in 0u64..template_args.len() {
+        out.push(expand_template_arg(template_args[i], vars))
+    }
+    out
+}
+
+/// Verified CLI/NDJSON preset for Antigravity (`agy` 1.6.6).
+/// Uses `-p {{prompt}}` (prompt immediately follows `-p`) and `--conversation {{session_id}}` for resume.
+pub fn preset_agy() -> HarnessProfile {
+    HarnessProfile {
+        name: "agy",
+        kind: HarnessKind.CliNdjson,
+        command: "agy",
+        args: ["--output-format", "stream-json", "-p", "{{prompt}}"],
+        resume_args: ["--conversation", "{{session_id}}", "--output-format", "stream-json", "-p", "{{prompt}}"],
+        env_strip: ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"],
+        preset: "agy",
+    }
+}
+
+/// Verified CLI/NDJSON preset for Claude Code (`claude` 2.1.354).
+/// Always includes `--verbose` (required by `--output-format stream-json` with `-p`) and `--` before prompt.
+pub fn preset_claude() -> HarnessProfile {
+    HarnessProfile {
+        name: "claude",
+        kind: HarnessKind.CliNdjson,
+        command: "claude",
+        args: ["-p", "--output-format", "stream-json", "--verbose", "--", "{{prompt}}"],
+        resume_args: ["-p", "--resume", "{{session_id}}", "--output-format", "stream-json", "--verbose", "--", "{{prompt}}"],
+        preset: "claude",
+    }
+}
+
+/// Verified CLI/NDJSON preset for OpenAI Codex CLI (`codex` 0.179.0).
+/// Turn 1 uses `codex exec --json --skip-git-repo-check -s {{sandbox}} {{prompt}}`.
+/// Turn 2 uses `codex exec resume --json --skip-git-repo-check {{session_id}} {{prompt}}` WITHOUT `-s` or `-C`.
+pub fn preset_codex() -> HarnessProfile {
+    HarnessProfile {
+        name: "codex",
+        kind: HarnessKind.CliNdjson,
+        command: "codex",
+        args: ["exec", "--json", "--skip-git-repo-check", "-s", "{{sandbox}}", "{{prompt}}"],
+        resume_args: ["exec", "resume", "--json", "--skip-git-repo-check", "{{session_id}}", "{{prompt}}"],
+        sandbox: .Some("workspace-write"),
+        preset: "codex",
+    }
+}
+
+/// Verified CLI/NDJSON preset for OmO (`omo` 5.1.201 / `senpi`).
+/// Uses `-p --mode json --session-dir {{session_dir}}` and `--session {{session_id}}` for resume.
+pub fn preset_omo() -> HarnessProfile {
+    HarnessProfile {
+        name: "omo",
+        kind: HarnessKind.CliNdjson,
+        command: "omo",
+        args: ["-p", "--mode", "json", "--session-dir", "{{session_dir}}", "--", "{{prompt}}"],
+        resume_args: ["-p", "--mode", "json", "--session-dir", "{{session_dir}}", "--session", "{{session_id}}", "--", "{{prompt}}"],
+        preset: "omo",
+    }
+}
+
+priv fn effective_preset(profile: HarnessProfile) -> str {
+    if !profile.preset.is_empty() {
+        return profile.preset.clone()
+    }
+    if profile.name.starts_with("agy") {
+        return "agy"
+    }
+    if profile.name.starts_with("claude") {
+        return "claude"
+    }
+    if profile.name.starts_with("codex") {
+        return "codex"
+    }
+    if profile.name.starts_with("omo") {
+        return "omo"
+    }
+    profile.name.clone()
+}
+
+priv fn template_contains(args: [str], needle: str) -> bool {
+    for i in 0u64..args.len() {
+        if args[i].contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the concrete argv for a CLI/NDJSON turn (Turn 1 or Turn 2 resume), injecting optional
+/// `--model` flags cleanly before `--` or `-p` when configured and not already in the template.
+pub fn build_cli_argv(
+    profile: HarnessProfile,
+    cwd: str,
+    session_id: Option<str>,
+    prompt: str,
+) -> Vec<str> fails { HarnessError } {
+    let is_resume: bool = session_id.is_some()
+    let sid: str = match session_id {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let sdir: str = match profile.session_dir {
+        .Some(d) => d.clone(),
+        .None => cwd.clone(),
+    }
+    let model_val: str = match profile.model {
+        .Some(m) => m.clone(),
+        .None => "",
+    }
+    let sandbox_val: str = match profile.sandbox {
+        .Some(sb) => sb.clone(),
+        .None => "workspace-write",
+    }
+    let vars: TemplateVars = TemplateVars {
+        prompt: prompt.clone(),
+        session_id: sid,
+        session_dir: sdir,
+        model: model_val.clone(),
+        sandbox: sandbox_val,
+        cwd: cwd.clone(),
+    }
+    let raw_tpl: Vec<str> = if is_resume {
+        if profile.resume_args.is_empty() {
+            fail HarnessError.ResumeUnsupported {
+                message: "CLI profile '${profile.name}' does not define resume_args",
+            }
+        }
+        profile.resume_args.clone()
+    } else {
+        profile.args.clone()
+    }
+    let has_model_tpl: bool = template_contains(raw_tpl, "{{model}}")
+    let expanded: Vec<str> = expand_args(raw_tpl, vars)
+    if model_val.is_empty() || has_model_tpl {
+        return expanded
+    }
+
+    let preset: str = effective_preset(profile)
+    let out: Vec<str> = Vec.with_capacity<str>(expanded.len() + 2u64)
+    if preset == "claude" || preset == "omo" {
+        let inserted: bool = false
+        for i in 0u64..expanded.len() {
+            if !inserted && expanded[i] == "--" {
+                out.push("--model")
+                out.push(model_val.clone())
+                inserted = true
+            }
+            out.push(expanded[i].clone())
+        }
+        if !inserted {
+            out.push("--model")
+            out.push(model_val)
+        }
+        return out
+    }
+    if preset == "agy" {
+        let inserted: bool = false
+        for i in 0u64..expanded.len() {
+            if !inserted && expanded[i] == "-p" {
+                out.push("--model")
+                out.push(model_val.clone())
+                inserted = true
+            }
+            out.push(expanded[i].clone())
+        }
+        if !inserted {
+            out.push("--model")
+            out.push(model_val)
+        }
+        return out
+    }
+    if preset == "codex" && !is_resume {
+        // Insert -m <model> immediately after "exec"
+        let inserted: bool = false
+        for i in 0u64..expanded.len() {
+            out.push(expanded[i].clone())
+            if !inserted && expanded[i] == "exec" {
+                out.push("-m")
+                out.push(model_val.clone())
+                inserted = true
+            }
+        }
+        return out
+    }
+    expanded
+}
+
+priv fn extract_text_blocks(content_node: std.json.DocNode) -> str {
+    if !content_node.is_array() {
+        return ""
+    }
+    let acc: str = ""
+    let it: std.json.DocElems = content_node.elems()
+    loop {
+        match it.next(content_node) {
+            .None => break,
+            .Some(block) => {
+                let btype: str = match block.get("type") {
+                    .Some(t) => t.as_str() ?? "",
+                    .None => "",
+                }
+                if btype == "text" {
+                    match block.get("text") {
+                        .Some(tn) => {
+                            match tn.as_str() {
+                                .Some(s) => acc.push(s),
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+        }
+    }
+    acc
+}
+
+/// Parses NDJSON output lines from any of the 4 verified CLI presets (`agy`, `claude`, `codex`, `omo`).
+pub fn parse_cli_ndjson_lines(preset_name: str, lines: [str]) -> TurnOutput fails { HarnessError } {
+    let session_id: str = ""
+    let final_text: str = ""
+    let delta_text: str = ""
+    let fallback_text: str = ""
+    let stop_reason: str = "end_turn"
+    let error_text: str = ""
+
+    for i in 0u64..lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") {
+            continue
+        }
+        let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+            std.json.Doc.parse(trimmed)?
+        }
+        let doc: std.json.Doc = match doc_res {
+            .Ok(d) => d,
+            .Err(_) => continue,
+        }
+        let root: std.json.DocNode = doc.root()
+
+        if preset_name == "agy" || preset_name == "agy-cli" {
+            let ev: str = match root.get("event") {
+                .Some(n) => n.as_str() ?? "",
+                .None => "",
+            }
+            if ev == "init" {
+                match root.get("conversation_id") {
+                    .Some(c) => {
+                        let cid: str = c.as_str() ?? ""
+                        if !cid.is_empty() {
+                            session_id = cid
+                        }
+                    },
+                    .None => {},
+                }
+            } else if ev == "step_update" {
+                match root.get("step_update") {
+                    .Some(su) => {
+                        let stype: str = match su.get("step_type") {
+                            .Some(t) => t.as_str() ?? "",
+                            .None => "",
+                        }
+                        if stype == "agent_response" {
+                            match su.get("text_delta") {
+                                .Some(d) => {
+                                    match d.as_str() {
+                                        .Some(s) => delta_text.push(s),
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            } else if ev == "result" {
+                match root.get("result") {
+                    .Some(res) => {
+                        match res.get("conversation_id") {
+                            .Some(c) => {
+                                let cid: str = c.as_str() ?? ""
+                                if !cid.is_empty() {
+                                    session_id = cid
+                                }
+                            },
+                            .None => {},
+                        }
+                        let st: str = match res.get("status") {
+                            .Some(s) => s.as_str() ?? "",
+                            .None => "",
+                        }
+                        if st == "SUCCESS" {
+                            match res.get("response") {
+                                .Some(r) => {
+                                    let txt: str = r.as_str() ?? ""
+                                    if !txt.is_empty() {
+                                        final_text = txt
+                                    }
+                                },
+                                .None => {},
+                            }
+                        } else if st == "ERROR" {
+                            match res.get("error") {
+                                .Some(e) => error_text = e.as_str() ?? "agy CLI error",
+                                .None => error_text = "agy CLI error",
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        } else if preset_name == "claude" {
+            let mtype: str = match root.get("type") {
+                .Some(n) => n.as_str() ?? "",
+                .None => "",
+            }
+            match root.get("session_id") {
+                .Some(s) => {
+                    let sid: str = s.as_str() ?? ""
+                    if !sid.is_empty() {
+                        session_id = sid
+                    }
+                },
+                .None => {},
+            }
+            if mtype == "assistant" {
+                match root.get("message") {
+                    .Some(msg) => {
+                        match msg.get("content") {
+                            .Some(content) => {
+                                let txt: str = extract_text_blocks(content)
+                                if !txt.is_empty() {
+                                    fallback_text = txt
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            } else if mtype == "result" {
+                let is_err: bool = match root.get("is_error") {
+                    .Some(b) => b.as_bool() ?? false,
+                    .None => false,
+                }
+                let sub: str = match root.get("subtype") {
+                    .Some(s) => s.as_str() ?? "",
+                    .None => "",
+                }
+                match root.get("stop_reason") {
+                    .Some(sr) => {
+                        let srs: str = sr.as_str() ?? ""
+                        if !srs.is_empty() {
+                            stop_reason = srs
+                        }
+                    },
+                    .None => {},
+                }
+                if is_err {
+                    match root.get("result") {
+                        .Some(r) => error_text = r.as_str() ?? "claude CLI error",
+                        .None => error_text = "claude CLI error",
+                    }
+                } else if sub == "success" {
+                    match root.get("result") {
+                        .Some(r) => {
+                            let txt: str = r.as_str() ?? ""
+                            if !txt.is_empty() {
+                                final_text = txt
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        } else if preset_name == "codex" {
+            let mtype: str = match root.get("type") {
+                .Some(n) => n.as_str() ?? "",
+                .None => "",
+            }
+            if mtype == "thread.started" {
+                match root.get("thread_id") {
+                    .Some(t) => {
+                        let tid: str = t.as_str() ?? ""
+                        if !tid.is_empty() {
+                            session_id = tid
+                        }
+                    },
+                    .None => {},
+                }
+            } else if mtype == "item.completed" {
+                match root.get("item") {
+                    .Some(item) => {
+                        let itype: str = match item.get("type") {
+                            .Some(t) => t.as_str() ?? "",
+                            .None => "",
+                        }
+                        if itype == "agent_message" {
+                            match item.get("text") {
+                                .Some(tx) => {
+                                    let txt: str = tx.as_str() ?? ""
+                                    if !txt.is_empty() {
+                                        final_text = txt
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            } else if mtype == "turn.failed" {
+                match root.get("error") {
+                    .Some(err_obj) => {
+                        match err_obj.get("message") {
+                            .Some(m) => error_text = m.as_str() ?? "codex turn failed",
+                            .None => error_text = "codex turn failed",
+                        }
+                    },
+                    .None => error_text = "codex turn failed",
+                }
+            }
+        } else if preset_name == "omo" {
+            let mtype: str = match root.get("type") {
+                .Some(n) => n.as_str() ?? "",
+                .None => "",
+            }
+            if mtype == "session" {
+                match root.get("id") {
+                    .Some(idn) => {
+                        let sid: str = idn.as_str() ?? ""
+                        if !sid.is_empty() {
+                            session_id = sid
+                        }
+                    },
+                    .None => {},
+                }
+            } else if mtype == "session_lifecycle" {
+                match root.get("sessionId") {
+                    .Some(idn) => {
+                        let sid: str = idn.as_str() ?? ""
+                        if !sid.is_empty() && session_id.is_empty() {
+                            session_id = sid
+                        }
+                    },
+                    .None => {},
+                }
+            } else if mtype == "message_update" {
+                match root.get("assistantMessageEvent") {
+                    .Some(ame) => {
+                        let atype: str = match ame.get("type") {
+                            .Some(t) => t.as_str() ?? "",
+                            .None => "",
+                        }
+                        if atype == "text_delta" {
+                            match ame.get("delta") {
+                                .Some(d) => {
+                                    match d.as_str() {
+                                        .Some(s) => delta_text.push(s),
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            } else if mtype == "message_end" || mtype == "turn_end" {
+                // Strictly filter message.role == "assistant" so custom/user messages are ignored.
+                match root.get("message") {
+                    .Some(msg) => {
+                        let role: str = match msg.get("role") {
+                            .Some(r) => r.as_str() ?? "",
+                            .None => "",
+                        }
+                        if role == "assistant" {
+                            match msg.get("content") {
+                                .Some(content) => {
+                                    let txt: str = extract_text_blocks(content)
+                                    if !txt.is_empty() {
+                                        fallback_text = txt
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            } else if mtype == "error" {
+                match root.get("message") {
+                    .Some(m) => error_text = m.as_str() ?? "omo CLI error",
+                    .None => error_text = "omo CLI error",
+                }
+            }
+        }
+    }
+
+    if !error_text.is_empty() {
+        fail HarnessError.ProcessFailed {
+            exit_code: 1i32,
+            stderr: "",
+            message: error_text,
+        }
+    }
+
+    let chosen_text: str = if !final_text.is_empty() {
+        final_text
+    } else if !delta_text.is_empty() {
+        delta_text
+    } else {
+        fallback_text
+    }
+
+    TurnOutput {
+        session_id,
+        text: chosen_text,
+        stop_reason,
+        tool_events: [],
+    }
+}
+
+/// Convenience wrapper splitting `stdout_text` into lines and parsing according to `preset_name`.
+pub fn parse_cli_ndjson(preset_name: str, stdout_text: str) -> TurnOutput fails { HarnessError } {
+    let lines: Vec<str> = stdout_text.lines()
+    parse_cli_ndjson_lines(preset_name, lines)?
+}
+
+/// Runs one stateless CLI/NDJSON turn (spawning per turn with start or resume args and scrubbed env).
+pub fn run_cli_turn(
+    profile: HarnessProfile,
+    cwd: str,
+    session_id: Option<str>,
+    prompt: str,
+    timeout_ms: u64,
+) -> TurnOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { HarnessError } {
+    if profile.command.is_empty() {
+        fail HarnessError.InvalidConfig { message: "CLI harness command is empty" }
+    }
+    let fallback_sid: str = match session_id {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+    let argv: Vec<str> = build_cli_argv(profile, cwd, session_id, prompt)?
+
+    let proc_cmd: std.sys.Command = std.sys.command(profile.command)
+    for i in 0u64..argv.len() {
+        std.sys.arg(mut proc_cmd, argv[i])
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut proc_cmd, cwd)
+    }
+    if timeout_ms > 0u64 {
+        std.sys.timeout(mut proc_cmd, timeout_ms * 1_000_000u64)
+    }
+    let env_list: Vec<str> = build_child_env(profile.env_strip)
+    proc_cmd.env = .Some(move env_list)
+
+    let started_ns: u64 = std.sys.Clock.now()
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(proc_cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        err => fail HarnessError.SpawnFailed { message: io_err_msg(err) },
+    }
+
+    let wait_res: Result<bool, std.sys.IoError> = try {
+        child.close_stdin()
+        if timeout_ms > 0u64 {
+            let now_ns: u64 = std.sys.Clock.now()
+            let budget_ns: u64 = timeout_ms * 1_000_000u64
+            let elapsed_ns: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
+            let rem_ns: u64 = if budget_ns > elapsed_ns { budget_ns - elapsed_ns } else { 1_000_000u64 }
+            let waited: Option<std.sys.Exit> = child.wait_within(rem_ns)?
+            waited.is_some()
+        } else {
+            true
+        }
+    }
+
+    let out: std.sys.Output = match wait_res {
+        .Ok(finished) => {
+            if !finished {
+                std.sys.IoChild.abort(move child)
+                fail HarnessError.TimedOut {
+                    message: "CLI harness '${profile.name}' timed out after ${timeout_ms} ms",
+                }
+            }
+            try {
+                std.sys.IoChild.close(move child)?
+            } catch {
+                err => {
+                    if err.kind is std.sys.IoKind.TimedOut {
+                        fail HarnessError.TimedOut {
+                            message: "CLI harness '${profile.name}' timed out after ${timeout_ms} ms",
+                        }
+                    }
+                    fail HarnessError.IoFailed { message: io_err_msg(err) }
+                },
+            }
+        },
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            if err.kind is std.sys.IoKind.TimedOut {
+                fail HarnessError.TimedOut {
+                    message: "CLI harness '${profile.name}' timed out after ${timeout_ms} ms",
+                }
+            }
+            fail HarnessError.IoFailed { message: io_err_msg(err) }
+        },
+    }
+
+    let code: i32 = exit_code_i32(out.status)
+    if out.timed_out {
+        fail HarnessError.TimedOut {
+            message: "CLI harness '${profile.name}' timed out after ${timeout_ms} ms",
+        }
+    }
+    if code != 0i32 {
+        fail HarnessError.ProcessFailed {
+            exit_code: code,
+            stderr: out.stderr.clone(),
+            message: "CLI harness '${profile.name}' exited with code ${code}",
+        }
+    }
+
+    let preset: str = effective_preset(profile)
+    let parsed: TurnOutput = parse_cli_ndjson(preset, out.stdout)?
+    if parsed.session_id.is_empty() && !fallback_sid.is_empty() {
+        TurnOutput {
+            session_id: fallback_sid,
+            text: parsed.text,
+            stop_reason: parsed.stop_reason,
+            tool_events: parsed.tool_events,
+        }
+    } else {
+        parsed
+    }
+}

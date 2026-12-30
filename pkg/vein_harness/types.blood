@@ -1,0 +1,120 @@
+namespace vein_harness
+
+/// Structured protocol transport kind for an agent harness.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum HarnessKind {
+    Acp,
+    CliNdjson,
+}
+
+/// Declarative configuration profile for an ACP or CLI/NDJSON harness.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HarnessProfile {
+    pub name: str,
+    pub kind: HarnessKind,
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub resume_args: Vec<str> = [],
+    pub model: Option<str> = .None,
+    pub thought_level: Option<str> = .None,
+    pub mode: Option<str> = .None,
+    pub sandbox: Option<str> = .None,
+    pub idle_timeout_ms: u64 = 120_000u64,
+    pub env_strip: Vec<str> = [],
+    pub session_dir: Option<str> = .None,
+    pub preset: str = "",
+}
+
+/// Structured tool execution progress recorded during a harness turn.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToolEvent {
+    pub tool_call_id: str,
+    pub title: str,
+    pub kind: str,
+    pub status: str,
+}
+
+/// Completed output of a single harness turn (ACP or CLI/NDJSON).
+@derive(std.Json, std.Eq, std.Show)
+pub struct TurnOutput {
+    pub session_id: str,
+    pub text: str,
+    pub stop_reason: str,
+    pub tool_events: Vec<ToolEvent> = [],
+}
+
+/// One selectable option in an ACP `session/request_permission` request.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PermissionOption {
+    pub option_id: str,
+    pub name: str,
+    pub kind: str,
+}
+
+/// Normalized ACP `session/request_permission` prompt delivered to the caller callback.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PermissionPrompt {
+    pub session_id: str,
+    pub tool_call_id: str,
+    pub title: str,
+    pub kind: str,
+    pub locations: Vec<str> = [],
+    pub raw_input_json: str = "{}",
+    pub options: Vec<PermissionOption> = [],
+}
+
+/// Finds the first option ID in `prompt.options` matching `kind` (for example `"allow_once"` or `"reject_once"`).
+pub fn PermissionPrompt.find_option_by_kind(prompt: PermissionPrompt, kind: str) -> Option<str> {
+    for i in 0u64..prompt.options.len() {
+        if prompt.options[i].kind == kind {
+            return .Some(prompt.options[i].option_id.clone())
+        }
+    }
+    .None
+}
+
+/// Caller decision returned in response to an ACP `session/request_permission` prompt.
+@derive(std.Eq, std.Show)
+pub enum PermissionChoice {
+    AllowOnce { option_id: str },
+    RejectOnce { option_id: str },
+    Cancelled,
+}
+
+/// Constructs an `AllowOnce` choice for `option_id`.
+pub fn PermissionChoice.allow_once(move option_id: str) -> PermissionChoice {
+    PermissionChoice.AllowOnce { option_id }
+}
+
+/// Constructs a `RejectOnce` choice for `option_id`.
+pub fn PermissionChoice.reject_once(move option_id: str) -> PermissionChoice {
+    PermissionChoice.RejectOnce { option_id }
+}
+
+/// Constructs a `Cancelled` choice.
+pub fn PermissionChoice.cancelled() -> PermissionChoice {
+    PermissionChoice.Cancelled
+}
+
+/// Real-time lifecycle events emitted by the ACP client during a turn so the daemon can drive
+/// `RequestPermission -> ApprovePermission -> ExecApprovedTool -> FinishApprovedTool -> FinishLaneTurn`.
+@derive(std.Eq, std.Show)
+pub enum AcpLifecycleEvent {
+    TextDelta { text: str },
+    PermissionRequested { prompt: PermissionPrompt },
+    ToolExecStarted { tool_call_id: str, title: str, kind: str },
+    ToolExecFinished { tool_call_id: str, title: str, kind: str, status: str },
+}
+
+/// Error returned by ACP or CLI/NDJSON harness operations.
+@derive(std.Eq, std.Show)
+pub enum HarnessError {
+    SpawnFailed { message: str },
+    IoFailed { message: str },
+    ProtocolError { message: str },
+    RpcError { code: i32, message: str },
+    ResumeUnsupported { message: str },
+    TimedOut { message: str },
+    ProcessFailed { exit_code: i32, stderr: str, message: str },
+    InvalidConfig { message: str },
+}

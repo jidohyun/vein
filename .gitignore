@@ -1,0 +1,15 @@
+# Build artifacts
+/target/
+/vein
+*.o
+*.a
+*.dylib
+*.so
+.blood/
+.DS_Store
+
+# Runtime state & local secrets
+/.vein/
+*.env
+vein.local.toml
+vein.local.json

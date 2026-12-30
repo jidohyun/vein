@@ -1,0 +1,495 @@
+namespace vein_journal
+
+priv fn require_field(obj: std.json.Value, key: str, line_no: u64) -> std.json.Value fails { JournalError } {
+    obj.get(key) catch {
+        std.NotFound {} => fail JournalError.Decode {
+            message: "line ${line_no}: missing required field '${key}'",
+        },
+    }
+}
+
+priv fn require_u64_field(obj: std.json.Value, key: str, line_no: u64) -> u64 fails { JournalError } {
+    let val = require_field(obj, key, line_no)?
+    match val.as_u64() {
+        .Some(n) => n,
+        .None => fail JournalError.Decode {
+            message: "line ${line_no}: field '${key}' must be a non-negative integer",
+        },
+    }
+}
+
+priv fn require_str_field(obj: std.json.Value, key: str, line_no: u64) -> str fails { JournalError } {
+    let val = require_field(obj, key, line_no)?
+    match val.as_str() {
+        .Some(s) => s,
+        .None => fail JournalError.Decode {
+            message: "line ${line_no}: field '${key}' must be a string",
+        },
+    }
+}
+
+priv fn optional_str_field(obj: std.json.Value, key: str, line_no: u64) -> Option<str> fails { JournalError } {
+    let found: Result<std.json.Value, std.NotFound> = try { obj.get(key)? }
+    match found {
+        .Err(_) => .None,
+        .Ok(val) => {
+            if val.is_null() {
+                return .None
+            }
+            match val.as_str() {
+                .Some(s) => .Some(s),
+                .None => fail JournalError.Decode {
+                    message: "line ${line_no}: optional field '${key}' must be a string",
+                },
+            }
+        },
+    }
+}
+
+priv fn decode_lane_state_map(obj: std.json.Value, key: str, line_no: u64) -> Map<str, vein_core.LaneState> fails { JournalError } {
+    let map_val = require_field(obj, key, line_no)?
+    let out: Map<str, vein_core.LaneState> = Map.new()
+    match map_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(raw) = values[i].as_str() else {
+                    fail JournalError.Decode {
+                        message: "line ${line_no}: ${key}[${keys[i]}] must be a string",
+                    }
+                }
+                let parsed = vein_core.LaneState.from_tla_str(raw) catch {
+                    e => fail JournalError.Decode { message: "line ${line_no}: ${e.message}" }
+                }
+                out.insert(keys[i].clone(), parsed)
+            }
+        },
+        _ => fail JournalError.Decode { message: "line ${line_no}: field '${key}' must be a JSON object" },
+    }
+    out
+}
+
+priv fn decode_u64_map(obj: std.json.Value, key: str, line_no: u64) -> Map<str, u64> fails { JournalError } {
+    let map_val = require_field(obj, key, line_no)?
+    let out: Map<str, u64> = Map.new()
+    match map_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(n) = values[i].as_u64() else {
+                    fail JournalError.Decode {
+                        message: "line ${line_no}: ${key}[${keys[i]}] must be a non-negative integer",
+                    }
+                }
+                out.insert(keys[i].clone(), n)
+            }
+        },
+        _ => fail JournalError.Decode { message: "line ${line_no}: field '${key}' must be a JSON object" },
+    }
+    out
+}
+
+priv fn decode_perm_map(obj: std.json.Value, key: str, line_no: u64) -> Map<str, vein_core.PermState> fails { JournalError } {
+    let map_val = require_field(obj, key, line_no)?
+    let out: Map<str, vein_core.PermState> = Map.new()
+    match map_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(raw) = values[i].as_str() else {
+                    fail JournalError.Decode {
+                        message: "line ${line_no}: ${key}[${keys[i]}] must be a string",
+                    }
+                }
+                let parsed = vein_core.PermState.from_tla_str(raw) catch {
+                    e => fail JournalError.Decode { message: "line ${line_no}: ${e.message}" }
+                }
+                out.insert(keys[i].clone(), parsed)
+            }
+        },
+        _ => fail JournalError.Decode { message: "line ${line_no}: field '${key}' must be a JSON object" },
+    }
+    out
+}
+
+priv fn decode_bool_map(obj: std.json.Value, key: str, line_no: u64) -> Map<str, bool> fails { JournalError } {
+    let map_val = require_field(obj, key, line_no)?
+    let out: Map<str, bool> = Map.new()
+    match map_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(b) = values[i].as_bool() else {
+                    fail JournalError.Decode {
+                        message: "line ${line_no}: ${key}[${keys[i]}] must be a boolean",
+                    }
+                }
+                out.insert(keys[i].clone(), b)
+            }
+        },
+        _ => fail JournalError.Decode { message: "line ${line_no}: field '${key}' must be a JSON object" },
+    }
+    out
+}
+
+priv fn decode_close_auth_map(obj: std.json.Value, key: str, line_no: u64) -> Map<str, vein_core.CloseAuth> fails { JournalError } {
+    let map_val = require_field(obj, key, line_no)?
+    let out: Map<str, vein_core.CloseAuth> = Map.new()
+    match map_val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(raw) = values[i].as_str() else {
+                    fail JournalError.Decode {
+                        message: "line ${line_no}: ${key}[${keys[i]}] must be a string",
+                    }
+                }
+                let parsed = vein_core.CloseAuth.from_tla_str(raw) catch {
+                    e => fail JournalError.Decode { message: "line ${line_no}: ${e.message}" }
+                }
+                out.insert(keys[i].clone(), parsed)
+            }
+        },
+        _ => fail JournalError.Decode { message: "line ${line_no}: field '${key}' must be a JSON object" },
+    }
+    out
+}
+
+/// Parse one NDJSON line from `journal.ndjson` into a structured `JournalEntry`.
+pub fn parse_journal_line(line: str, line_no: u64) -> JournalEntry fails { JournalError } {
+    let obj = std.json.Value.parse(line) catch {
+        e => fail JournalError.Decode { message: "line ${line_no}: invalid JSON: ${e}" }
+    }
+    if !obj.is_object() {
+        fail JournalError.Decode { message: "line ${line_no}: expected JSON object" }
+    }
+    let seq = require_u64_field(obj, "seq", line_no)?
+    let ts = require_u64_field(obj, "ts", line_no)?
+    let action = require_str_field(obj, "action", line_no)?
+    let lane = optional_str_field(obj, "lane", line_no)?
+    let daemon_raw = require_str_field(obj, "daemonState", line_no)?
+    let daemon_state = vein_core.DaemonState.from_tla_str(daemon_raw) catch {
+        e => fail JournalError.Decode { message: "line ${line_no}: ${e.message}" }
+    }
+    let lead_active_turn = require_u64_field(obj, "leadActiveTurn", line_no)?
+    let lead_queue = require_u64_field(obj, "leadQueue", line_no)?
+    let lane_state = decode_lane_state_map(obj, "laneState", line_no)?
+    let lane_active_turn = decode_u64_map(obj, "laneActiveTurn", line_no)?
+    let lane_queue = decode_u64_map(obj, "laneQueue", line_no)?
+    let lane_perm = decode_perm_map(obj, "lanePerm", line_no)?
+    let lane_exec = decode_bool_map(obj, "laneExec", line_no)?
+    let lane_verified = decode_bool_map(obj, "laneVerified", line_no)?
+    let lane_close_auth = decode_close_auth_map(obj, "laneCloseAuth", line_no)?
+
+    JournalEntry {
+        seq,
+        ts,
+        action,
+        lane,
+        daemon_state,
+        lead_active_turn,
+        lead_queue,
+        lane_state: move lane_state,
+        lane_active_turn: move lane_active_turn,
+        lane_queue: move lane_queue,
+        lane_perm: move lane_perm,
+        lane_exec: move lane_exec,
+        lane_verified: move lane_verified,
+        lane_close_auth: move lane_close_auth,
+    }
+}
+
+/// Read and parse every non-empty line in `journal.ndjson`.
+pub fn read_journal_entries(path: str) -> Vec<JournalEntry> needs { std.sys.Fs } fails { JournalError } {
+    let lines = read_journal_lines(path)?
+    let entries: Vec<JournalEntry> = Vec.with_capacity(lines.len())
+    let idx: u64 = 1u64
+    for line in lines {
+        entries.push(parse_journal_line(line, idx)?)
+        idx = idx + 1u64
+    }
+    entries
+}
+
+priv fn collect_all_lanes_and_max_queue(entries: [JournalEntry], min_max_queue: u64) -> (Vec<str>, u64) {
+    let seen: Set<str> = Set.new()
+    let max_q = min_max_queue
+    for entry in entries {
+        if entry.lead_queue > max_q {
+            max_q = entry.lead_queue
+        }
+        for k in entry.lane_state.keys_view() {
+            let _ = seen.insert(k.clone())
+        }
+        for k in entry.lane_active_turn.keys_view() {
+            let _ = seen.insert(k.clone())
+        }
+        for k in entry.lane_queue.keys_view() {
+            let _ = seen.insert(k.clone())
+            if entry.lane_queue.get_view(k) is .Some(q) {
+                if q > max_q {
+                    max_q = q
+                }
+            }
+        }
+        for k in entry.lane_perm.keys_view() {
+            let _ = seen.insert(k.clone())
+        }
+        for k in entry.lane_exec.keys_view() {
+            let _ = seen.insert(k.clone())
+        }
+        for k in entry.lane_verified.keys_view() {
+            let _ = seen.insert(k.clone())
+        }
+        for k in entry.lane_close_auth.keys_view() {
+            let _ = seen.insert(k.clone())
+        }
+    }
+    let lanes: Vec<str> = Vec.with_capacity(seen.len())
+    for l in seen.items_view() {
+        lanes.push(l.clone())
+    }
+    lanes.sort()
+    (move lanes, max_q)
+}
+
+priv fn verify_state_matches_entry(
+    state: vein_core.EngineState,
+    entry: JournalEntry,
+    step_no: u64,
+) fails { JournalError } {
+    if state.daemon_state != entry.daemon_state {
+        fail JournalError.Transition {
+            message: "step ${step_no}: daemonState mismatch between replay and journal",
+        }
+    }
+    if state.lead_active_turn != entry.lead_active_turn {
+        fail JournalError.Transition {
+            message: "step ${step_no}: leadActiveTurn mismatch between replay and journal",
+        }
+    }
+    if state.lead_queue != entry.lead_queue {
+        fail JournalError.Transition {
+            message: "step ${step_no}: leadQueue mismatch between replay and journal",
+        }
+    }
+    if state.lanes.len() != entry.lane_state.len() {
+        fail JournalError.Transition {
+            message: "step ${step_no}: lane count mismatch between replay and journal",
+        }
+    }
+    for lane_id in state.sorted_lane_ids() {
+        let .Some(rec) = state.lanes.get_view(lane_id) else {
+            continue
+        }
+        let .Some(es) = entry.lane_state.get_view(lane_id) else {
+            fail JournalError.Transition { message: "step ${step_no}: missing laneState[${lane_id}]" }
+        }
+        let .Some(eat) = entry.lane_active_turn.get_view(lane_id) else {
+            fail JournalError.Transition { message: "step ${step_no}: missing laneActiveTurn[${lane_id}]" }
+        }
+        let .Some(eq) = entry.lane_queue.get_view(lane_id) else {
+            fail JournalError.Transition { message: "step ${step_no}: missing laneQueue[${lane_id}]" }
+        }
+        let .Some(ep) = entry.lane_perm.get_view(lane_id) else {
+            fail JournalError.Transition { message: "step ${step_no}: missing lanePerm[${lane_id}]" }
+        }
+        let .Some(eex) = entry.lane_exec.get_view(lane_id) else {
+            fail JournalError.Transition { message: "step ${step_no}: missing laneExec[${lane_id}]" }
+        }
+        let .Some(ev) = entry.lane_verified.get_view(lane_id) else {
+            fail JournalError.Transition { message: "step ${step_no}: missing laneVerified[${lane_id}]" }
+        }
+        let .Some(eca) = entry.lane_close_auth.get_view(lane_id) else {
+            fail JournalError.Transition { message: "step ${step_no}: missing laneCloseAuth[${lane_id}]" }
+        }
+
+        if rec.state != es
+            || rec.active_turn != eat
+            || rec.queue != eq
+            || rec.perm != ep
+            || rec.exec != eex
+            || rec.verified != ev
+            || rec.close_auth != eca
+        {
+            fail JournalError.Transition {
+                message: "step ${step_no}: lane '${lane_id}' state mismatch between replay and journal",
+            }
+        }
+    }
+}
+
+/// Replay `journal.ndjson` from step 1 through the last entry, validating every
+/// `spec/Vein.tla` transition and all 6 invariants at every step.
+pub fn replay_journal_with_max_queue(
+    path: str,
+    min_max_queue: u64,
+) -> vein_core.EngineState needs { std.sys.Fs } fails { JournalError } {
+    let entries = read_journal_entries(path)?
+    if entries.is_empty() {
+        fail JournalError.EmptyJournal { path: path.clone() }
+    }
+
+    let (_, max_q) = collect_all_lanes_and_max_queue(entries, min_max_queue)
+    let first = entries[0]
+    if first.action != "Init" {
+        fail JournalError.Transition {
+            message: "step 1 must have action 'Init', got '${first.action}'",
+        }
+    }
+
+    let init_lanes: Vec<str> = []
+    for k in first.lane_state.keys_view() {
+        init_lanes.push(k.clone())
+    }
+    init_lanes.sort()
+
+    let state = vein_core.EngineState.init(max_q, init_lanes)
+    state.seq = first.seq
+    verify_state_matches_entry(state, first, 1u64)?
+    vein_core.check_invariants(state) catch {
+        inv => fail JournalError.Invariant { message: "step 1: ${inv.invariant}: ${inv.message}" }
+    }
+
+    let idx: u64 = 1u64
+    while idx < entries.len() {
+        let step_no = idx + 1u64
+        let entry = entries[idx]
+        if entry.action == "Stutter" {
+            verify_state_matches_entry(state, entry, step_no)?
+            state.seq = entry.seq
+        } else {
+            let action = vein_core.Action.from_name(entry.action, entry.lane) catch {
+                e => fail JournalError.Transition { message: "step ${step_no}: ${e.message}" }
+            }
+            vein_core.apply(mut state, action) catch {
+                e => fail JournalError.Transition { message: "step ${step_no}: ${e.action}: ${e.message}" }
+            }
+            verify_state_matches_entry(state, entry, step_no)?
+            state.seq = entry.seq
+        }
+        vein_core.check_invariants(state) catch {
+            inv => fail JournalError.Invariant { message: "step ${step_no}: ${inv.invariant}: ${inv.message}" }
+        }
+        idx = idx + 1u64
+    }
+
+    state
+}
+
+/// Replay `journal.ndjson` inferring `max_queue` (at least 2) from observed journal entries.
+pub fn replay_journal(path: str) -> vein_core.EngineState needs { std.sys.Fs } fails { JournalError } {
+    replay_journal_with_max_queue(path, 2u64)?
+}
+
+/// Cleanly transition a replayed state through `DaemonCrash` (if still `Running`)
+/// and `DaemonRecover`, appending each step to `w` so crash recovery after an unclean
+/// shutdown remains 100% verifiable by `tla-blood -trace`.
+pub fn recover_after_replay(
+    mut state: vein_core.EngineState,
+    w: JournalWriter,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { JournalError } {
+    if state.daemon_state == vein_core.DaemonState.Running {
+        vein_core.apply(mut state, vein_core.Action.DaemonCrash) catch {
+            e => fail JournalError.Transition { message: "${e.action}: ${e.message}" }
+        }
+        w.append_state(state, "DaemonCrash", .None, ts_ms)?
+    }
+    vein_core.apply(mut state, vein_core.Action.DaemonRecover) catch {
+        e => fail JournalError.Transition { message: "${e.action}: ${e.message}" }
+    }
+    w.append_state(state, "DaemonRecover", .None, ts_ms + 1u64)?
+}
+
+priv fn build_backfilled_state(entry: JournalEntry, all_lanes: [str], max_queue: u64) -> vein_core.EngineState {
+    let lanes: Map<str, vein_core.LaneRecord> = Map.new()
+    for lane_id in all_lanes {
+        let rec = vein_core.LaneRecord.unlaunched()
+        if entry.lane_state.get_view(lane_id) is .Some(st) {
+            rec.state = st
+        }
+        if entry.lane_active_turn.get_view(lane_id) is .Some(at) {
+            rec.active_turn = at
+        }
+        if entry.lane_queue.get_view(lane_id) is .Some(q) {
+            rec.queue = q
+        }
+        if entry.lane_perm.get_view(lane_id) is .Some(p) {
+            rec.perm = p
+        }
+        if entry.lane_exec.get_view(lane_id) is .Some(ex) {
+            rec.exec = ex
+        }
+        if entry.lane_verified.get_view(lane_id) is .Some(v) {
+            rec.verified = v
+        }
+        if entry.lane_close_auth.get_view(lane_id) is .Some(ca) {
+            rec.close_auth = ca
+        }
+        lanes.insert(lane_id.clone(), move rec)
+    }
+    vein_core.EngineState {
+        daemon_state: entry.daemon_state,
+        lead_active_turn: entry.lead_active_turn,
+        lead_queue: entry.lead_queue,
+        max_queue,
+        lanes: move lanes,
+        seq: entry.seq,
+    }
+}
+
+priv fn push_tla_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+/// Export a live `journal.ndjson` (including journals that introduce dynamic lane IDs
+/// after step 1) into a backfilled `.ndjson` trace and matching `.cfg` file directly
+/// verifiable by `tla-blood spec/Vein.tla -config <out_cfg_path> -trace <out_trace_path>`.
+pub fn export_tla_trace(
+    journal_path: str,
+    out_trace_path: str,
+    out_cfg_path: str,
+) -> ExportSummary needs { std.sys.Fs } fails { JournalError } {
+    let entries = read_journal_entries(journal_path)?
+    if entries.is_empty() {
+        fail JournalError.EmptyJournal { path: journal_path.clone() }
+    }
+
+    let (all_lanes, max_queue) = collect_all_lanes_and_max_queue(entries, 2u64)
+
+    // Build backfilled NDJSON trace
+    let trace_buf = std.bytes.Bytes.with_capacity(entries.len() * 256u64)
+    for entry in entries {
+        let state = build_backfilled_state(entry, all_lanes, max_queue)
+        let line = vein_core.encode_trace_line(state, entry.action, entry.lane, entry.ts)
+        trace_buf.push_str(line)
+        trace_buf.push_byte(10u8)
+    }
+
+    ensure_parent_dir(out_trace_path)?
+    std.sys.Fs.write(out_trace_path, std.bytes.Bytes.into_vec(move trace_buf)) catch {
+        e => fail io_err("write(${out_trace_path})", e)
+    }
+
+    // Build matching TLA+ .cfg file
+    let cfg_buf = std.bytes.Bytes.with_capacity(256u64)
+    cfg_buf.push_str("SPECIFICATION Spec\nCONSTANTS\n  Lanes = {")
+    let first = true
+    for lane_id in all_lanes {
+        if !first {
+            cfg_buf.push_str(", ")
+        }
+        first = false
+        push_tla_str(mut cfg_buf, lane_id)
+    }
+    cfg_buf.push_str("}\n  MaxQueue = ")
+    cfg_buf.push_u64(max_queue)
+    cfg_buf.push_str("\nINVARIANTS\n  TypeOK\n  SingleActiveTurn\n  NoSendWhenPausedOrTakenOver\n  VerifiedCloseOnly\n  PermissionBeforeExec\n  CrashRecoverable\nCHECK_DEADLOCK TRUE\n")
+
+    ensure_parent_dir(out_cfg_path)?
+    std.sys.Fs.write(out_cfg_path, std.bytes.Bytes.into_vec(move cfg_buf)) catch {
+        e => fail io_err("write(${out_cfg_path})", e)
+    }
+
+    ExportSummary {
+        steps: entries.len(),
+        lanes: move all_lanes,
+        max_queue,
+    }
+}

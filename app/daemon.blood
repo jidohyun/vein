@@ -1,0 +1,1455 @@
+namespace vein
+
+/// Error raised during daemon startup or persistence recovery.
+@derive(std.Eq, std.Show)
+pub enum DaemonError {
+    Journal { message: str },
+    Ipc { message: str },
+    Io { message: str },
+}
+
+pub fn DaemonError.describe(err: DaemonError) -> str {
+    match err {
+        .Journal { message } => message.clone(),
+        .Ipc { message } => message.clone(),
+        .Io { message } => message.clone(),
+    }
+}
+
+// --- JSON response DTOs for daemon control-plane RPCs ---
+
+@derive(std.Json)
+priv struct LaneActionResp {
+    lane_id: str,
+    action: str,
+    state: str,
+    session_id: str = "",
+    reply_text: str = "",
+    stop_reason: str = "",
+    verified: bool = false,
+    close_auth: str = "None",
+    stdout: str = "",
+    note: str = "",
+}
+
+@derive(std.Json)
+priv struct LaneSummaryItem {
+    lane_id: str,
+    state: str,
+    active_turn: u64,
+    queue: u64,
+    perm: str,
+    exec: bool,
+    verified: bool,
+    close_auth: str,
+    harness: str,
+    cwd: str,
+    channel_id: str,
+    thread_id: str,
+    session_id: str,
+    permission_profile: str,
+    model: str,
+    thought_level: str,
+    mode: str,
+    last_reason: str,
+    last_evidence: str,
+}
+
+@derive(std.Json)
+priv struct AllLanesStatusResp {
+    daemon_state: str,
+    lead_active_turn: u64,
+    lead_queue: u64,
+    seq: u64,
+    lanes: Vec<LaneSummaryItem>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PersistedLaneQueue {
+    lane_id: str,
+    prompts: Vec<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PersistedQueues {
+    lead_prompts: Vec<str> = [],
+    lane_queues: Vec<PersistedLaneQueue> = [],
+}
+
+/// Core stateful `vein` daemon coordinating the TLA+ state machine, durable journal/snapshot,
+/// serialized per-lane turn queues, hooks, harness adapters, and messenger channel routing.
+pub struct VeinDaemon {
+    pub config: vein_core.VeinConfig,
+    pub socket_path: str,
+    pub dry_run: bool,
+    pub journal_path: str,
+    pub snapshot_path: str,
+    pub queues_path: str,
+    pub writer: vein_journal.JournalWriter,
+    pub state: vein_core.EngineState,
+    pub started_ns: u64,
+    pub lead_session_id: str,
+    pub lead_queue_texts: Vec<str>,
+    pub lane_queues: Map<str, vein_harness.TurnQueue>,
+    pub lane_pending_prompts: Map<str, Vec<str>>,
+    pub done_claimed_at_ms: Map<str, u64>,
+    pub dry_run_replies: Vec<DryRunReply>,
+    pub deduper: vein_channel.EventDeduper,
+    pub pending_approvals: Map<str, Option<bool>>,
+    pub thread_to_lane: Map<str, str>,
+}
+
+priv fn thread_route_key(channel_id: str, thread_id: str) -> str {
+    "${channel_id}:${thread_id}"
+}
+
+priv fn lane_summary_of(lane_id: str, rec: vein_core.LaneRecord) -> LaneSummaryItem {
+    LaneSummaryItem {
+        lane_id: lane_id.clone(),
+        state: rec.state.as_tla_str(),
+        active_turn: rec.active_turn,
+        queue: rec.queue,
+        perm: rec.perm.as_tla_str(),
+        exec: rec.exec,
+        verified: rec.verified,
+        close_auth: rec.close_auth.as_tla_str(),
+        harness: rec.harness.clone(),
+        cwd: rec.cwd.clone(),
+        channel_id: rec.channel_id.clone(),
+        thread_id: rec.thread_id.clone(),
+        session_id: rec.session_id.clone(),
+        permission_profile: rec.permission_profile.clone(),
+        model: rec.model.clone(),
+        thought_level: rec.thought_level.clone(),
+        mode: rec.mode.clone(),
+        last_reason: rec.last_reason.clone(),
+        last_evidence: rec.last_evidence.clone(),
+    }
+}
+
+priv fn overlay_snapshot_metadata(
+    mut state: vein_core.EngineState,
+    snap_state: vein_core.EngineState,
+) {
+    let ids: Vec<str> = state.sorted_lane_ids()
+    for lane_id in ids {
+        if state.lanes.lookup(lane_id) is .Some(rec) {
+            if snap_state.lanes.get_view(lane_id) is .Some(snap_rec) {
+                rec.harness = snap_rec.harness.clone()
+                rec.cwd = snap_rec.cwd.clone()
+                rec.channel_id = snap_rec.channel_id.clone()
+                rec.thread_id = snap_rec.thread_id.clone()
+                rec.session_id = snap_rec.session_id.clone()
+                rec.last_reason = snap_rec.last_reason.clone()
+                rec.last_evidence = snap_rec.last_evidence.clone()
+                rec.permission_profile = snap_rec.permission_profile.clone()
+                rec.model = snap_rec.model.clone()
+                rec.thought_level = snap_rec.thought_level.clone()
+                rec.mode = snap_rec.mode.clone()
+            }
+            state.lanes.insert(lane_id.clone(), move rec)
+        }
+    }
+}
+
+priv fn write_json_file_atomic(
+    path: str,
+    encoded: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let bytes = std.bytes.Bytes.with_capacity(encoded.len() + 1u64)
+    bytes.push_str(encoded)
+    bytes.push_byte(10u8)
+
+    let nonce = std.sys.Clock.now()
+    let tmp_path = "${path}.tmp.${nonce}"
+    let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate) catch {
+        e => fail DaemonError.Io { message: "open(${tmp_path}): ${e}" }
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        ()
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        ()
+    }
+    match write_res {
+        .Ok(()) => {
+            if close_res is .Err(ce) {
+                let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(tmp_path)? }
+                if rm_res is .Err(re) { let _ = re }
+                fail DaemonError.Io { message: "close(${tmp_path}): ${ce}" }
+            }
+        },
+        .Err(we) => {
+            let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(tmp_path)? }
+            if rm_res is .Err(re) { let _ = re }
+            fail DaemonError.Io { message: "write/sync(${tmp_path}): ${we}" }
+        },
+    }
+    std.sys.Fs.rename(tmp_path, path) catch {
+        e => {
+            let rm_res: Result<(), std.sys.IoError> = try { std.sys.Fs.remove(tmp_path)? }
+            if rm_res is .Err(re) { let _ = re }
+            fail DaemonError.Io { message: "rename(${tmp_path} -> ${path}): ${e}" }
+        }
+    }
+}
+
+priv fn save_queues_atomic(
+    queues_path: str,
+    lead_prompts: [str],
+    lane_pending: Map<str, Vec<str>>,
+    sorted_lanes: [str],
+) needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    let lead_copy: Vec<str> = []
+    for p in lead_prompts {
+        lead_copy.push(p.clone())
+    }
+    let lanes_out: Vec<PersistedLaneQueue> = []
+    for lane_id in sorted_lanes {
+        if lane_pending.lookup(lane_id) is .Some(prompts) {
+            if !prompts.is_empty() {
+                lanes_out.push(PersistedLaneQueue {
+                    lane_id: lane_id.clone(),
+                    prompts: move prompts,
+                })
+            }
+        }
+    }
+    let encoded = std.json.encode(PersistedQueues {
+        lead_prompts: move lead_copy,
+        lane_queues: move lanes_out,
+    })
+    write_json_file_atomic(queues_path, encoded)?
+}
+
+priv fn load_persisted_queues(queues_path: str) -> PersistedQueues needs { std.sys.Fs } {
+    let exists: bool = try {
+        std.sys.Fs.exists(queues_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return PersistedQueues {}
+    }
+    let raw: str = try {
+        std.sys.Fs.read_text(queues_path)?
+    } catch {
+        std.Malformed { .. } => return PersistedQueues {},
+        std.sys.IoError { .. } => return PersistedQueues {},
+    }
+    let dec_res: Result<PersistedQueues, std.json.Bad> = try {
+        std.json.decode<PersistedQueues>(raw)?
+    }
+    match dec_res {
+        .Ok(pq) => pq,
+        .Err(_) => PersistedQueues {},
+    }
+}
+
+priv fn find_persisted_lane_prompts(pq: PersistedQueues, lane_id: str) -> Vec<str> {
+    for item in pq.lane_queues {
+        if item.lane_id == lane_id {
+            return item.prompts.clone()
+        }
+    }
+    []
+}
+
+/// Starts or crash-recovers a `VeinDaemon` from `cfg.data_dir`:
+/// - Fresh boot: initializes empty `EngineState`, appends `Init`, saves atomic snapshot + queues.
+/// - Restart / crash recovery: replays `journal.ndjson` via `replay_journal_with_max_queue`,
+///   overlays runtime lane metadata (`harness`, `cwd`, `channel_id`, `thread_id`, `session_id`,
+///   `model`, `thought_level`, `mode`, `permission_profile`) from `snapshot.json`,
+///   restores queued lead and lane prompt strings from `queues.json` (strictly aligned with
+///   replayed `lead_queue` and `rec.queue` counts so zero queued turns are lost or stuck),
+///   runs `recover_after_replay`, and persists the updated snapshot and queues atomically.
+pub fn VeinDaemon.start(
+    cfg: vein_core.VeinConfig,
+    socket_path: str,
+    dry_run: bool,
+) -> VeinDaemon needs { std.sys.Fs, std.sys.Clock } fails { DaemonError } {
+    std.sys.Fs.make_dir_all(cfg.data_dir) catch {
+        e => fail DaemonError.Io { message: "failed to create data_dir '${cfg.data_dir}': ${e}" }
+    }
+    let journal_path: str = std.path.join(cfg.data_dir, "journal.ndjson")
+    let snapshot_path: str = std.path.join(cfg.data_dir, "snapshot.json")
+    let queues_path: str = std.path.join(cfg.data_dir, "queues.json")
+    let writer: vein_journal.JournalWriter = vein_journal.JournalWriter.open(journal_path) catch {
+        e => fail DaemonError.Journal { message: "JournalWriter.open failed: ${e}" }
+    }
+
+    let journal_exists: bool = try {
+        std.sys.Fs.exists(journal_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let has_entries: bool = if journal_exists {
+        let lines_res: Result<Vec<str>, vein_journal.JournalError> = try {
+            vein_journal.read_journal_lines(journal_path)?
+        }
+        match lines_res {
+            .Ok(lines) => !lines.is_empty(),
+            .Err(_) => false,
+        }
+    } else {
+        false
+    }
+
+    let state: vein_core.EngineState = if has_entries {
+        let replayed: vein_core.EngineState = vein_journal.replay_journal_with_max_queue(
+            journal_path,
+            cfg.max_queue,
+        ) catch {
+            e => fail DaemonError.Journal { message: "replay_journal_with_max_queue failed: ${e}" }
+        }
+        let snap_exists: bool = try {
+            std.sys.Fs.exists(snapshot_path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if snap_exists {
+            let snap_res: Result<vein_core.EngineState, vein_journal.JournalError> = try {
+                vein_journal.load_snapshot(snapshot_path)?
+            }
+            if snap_res is .Ok(snap_state) {
+                overlay_snapshot_metadata(mut replayed, snap_state)
+            }
+        }
+        vein_journal.recover_after_replay(mut replayed, writer, vein_journal.clock_now_ms()) catch {
+            e => fail DaemonError.Journal { message: "recover_after_replay failed: ${e}" }
+        }
+        vein_journal.save_snapshot_atomic(snapshot_path, replayed) catch {
+            e => fail DaemonError.Journal { message: "save_snapshot_atomic failed: ${e}" }
+        }
+        replayed
+    } else {
+        let fresh: vein_core.EngineState = vein_core.EngineState.empty(cfg.max_queue)
+        writer.append_init(fresh, vein_journal.clock_now_ms()) catch {
+            e => fail DaemonError.Journal { message: "append_init failed: ${e}" }
+        }
+        vein_journal.save_snapshot_atomic(snapshot_path, fresh) catch {
+            e => fail DaemonError.Journal { message: "save_snapshot_atomic failed: ${e}" }
+        }
+        fresh
+    }
+
+    let persisted_q: PersistedQueues = if has_entries {
+        load_persisted_queues(queues_path)
+    } else {
+        PersistedQueues {}
+    }
+
+    // Reconcile lead_queue_texts so lead_queue_texts.len() == state.lead_queue
+    let lead_queue_texts: Vec<str> = Vec.with_capacity(state.lead_queue)
+    for p in persisted_q.lead_prompts {
+        if lead_queue_texts.len() < state.lead_queue {
+            lead_queue_texts.push(p.clone())
+        }
+    }
+    let missing_lead: u64 = if state.lead_queue > lead_queue_texts.len() {
+        state.lead_queue - lead_queue_texts.len()
+    } else {
+        0u64
+    }
+    for _i in 0u64..missing_lead {
+        lead_queue_texts.push("resume queued lead request")
+    }
+
+    // Reconcile per-lane TurnQueue + lane_pending_prompts so pending_len() == rec.queue
+    let lane_queues: Map<str, vein_harness.TurnQueue> = Map.new()
+    let lane_pending_prompts: Map<str, Vec<str>> = Map.new()
+    let thread_to_lane: Map<str, str> = Map.new()
+    let done_claimed_at_ms: Map<str, u64> = Map.new()
+    let now_ms: u64 = vein_journal.clock_now_ms()
+    let sorted_ids: Vec<str> = state.sorted_lane_ids()
+    for lane_id in sorted_ids {
+        let q = vein_harness.TurnQueue.new(lane_id, cfg.max_queue)
+        let pending_list: Vec<str> = []
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !rec.thread_id.is_empty() {
+                thread_to_lane.insert(thread_route_key(rec.channel_id, rec.thread_id), lane_id.clone())
+            }
+            if rec.state == vein_core.LaneState.DoneClaimed && rec.verified {
+                done_claimed_at_ms.insert(lane_id.clone(), now_ms)
+            }
+            let saved_prompts = find_persisted_lane_prompts(persisted_q, lane_id)
+            let q_idx: u64 = 0u64
+            while q_idx < rec.queue {
+                let prompt_txt: str = if q_idx < saved_prompts.len() {
+                    saved_prompts[q_idx].clone()
+                } else {
+                    "resume queued lane task"
+                }
+                let enq_r: Result<u64, vein_harness.QueueError> = try {
+                    q.enqueue("recovered-${q_idx}", prompt_txt)?
+                }
+                if enq_r is .Ok(_) {
+                    pending_list.push(prompt_txt)
+                }
+                q_idx = q_idx + 1u64
+            }
+        }
+        lane_queues.insert(lane_id.clone(), move q)
+        lane_pending_prompts.insert(lane_id.clone(), move pending_list)
+    }
+
+    let save_q_res: Result<(), DaemonError> = try {
+        save_queues_atomic(queues_path, lead_queue_texts, lane_pending_prompts, sorted_ids)?
+    }
+    if save_q_res is .Err(e) {
+        let _ = e.describe()
+    }
+
+    VeinDaemon {
+        config: cfg.clone(),
+        socket_path: socket_path.clone(),
+        dry_run,
+        journal_path,
+        snapshot_path,
+        queues_path,
+        writer,
+        state: move state,
+        started_ns: std.sys.Clock.now(),
+        lead_session_id: "",
+        lead_queue_texts: move lead_queue_texts,
+        lane_queues: move lane_queues,
+        lane_pending_prompts: move lane_pending_prompts,
+        done_claimed_at_ms: move done_claimed_at_ms,
+        dry_run_replies: [],
+        deduper: vein_channel.EventDeduper.default(),
+        pending_approvals: Map.new(),
+        thread_to_lane: move thread_to_lane,
+    }
+}
+
+priv fn persist_snapshot_best_effort(d: VeinDaemon) needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<(), vein_journal.JournalError> = try {
+        vein_journal.save_snapshot_atomic(d.snapshot_path, d.state)?
+    }
+    if res is .Err(e) {
+        let _ = e
+    }
+    let q_res: Result<(), DaemonError> = try {
+        save_queues_atomic(d.queues_path, d.lead_queue_texts, d.lane_pending_prompts, d.state.sorted_lane_ids())?
+    }
+    if q_res is .Err(qe) {
+        let _ = qe.describe()
+    }
+}
+
+priv fn push_lane_pending_prompt(mut d: VeinDaemon, lane_id: str, prompt: str) {
+    let list: Vec<str> = match d.lane_pending_prompts.lookup(lane_id) {
+        .Some(existing) => existing,
+        .None => [],
+    }
+    list.push(prompt.clone())
+    d.lane_pending_prompts.insert(lane_id.clone(), move list)
+}
+
+priv fn pop_lane_pending_prompt(mut d: VeinDaemon, lane_id: str) {
+    if d.lane_pending_prompts.lookup(lane_id) is .Some(existing) {
+        let rest: Vec<str> = if existing.len() > 1u64 {
+            existing.slice(1u64, existing.len())
+        } else {
+            []
+        }
+        d.lane_pending_prompts.insert(lane_id.clone(), move rest)
+    }
+}
+
+priv fn set_notes_if_exists(mut d: VeinDaemon, lane_id: str, reason: str, evidence: str) {
+    let notes_res: Result<(), vein_core.TransitionError> = try {
+        vein_core.set_lane_notes(mut d.state, lane_id, reason, evidence)?
+    }
+    if notes_res is .Err(e) {
+        let _ = e.message
+    }
+}
+
+priv fn step_action(
+    mut d: VeinDaemon,
+    action: vein_core.Action,
+) needs { std.sys.Fs, std.sys.Clock } fails { RuntimeError } {
+    apply_and_journal(mut d.state, d.writer, action)?
+}
+
+/// Internal objection-window timer check: dispatches `Action.ObjectionTimeoutClose` strictly
+/// inside the daemon once `now_ms - claimed_at >= config.objection_window_secs * 1000`.
+pub fn VeinDaemon.check_objection_timeouts(mut d: VeinDaemon) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: u64 = vein_journal.clock_now_ms()
+    let window_ms: u64 = d.config.objection_window_secs * 1_000u64
+    let ids: Vec<str> = d.state.sorted_lane_ids()
+    for lane_id in ids {
+        let .Some(claimed_ms) = d.done_claimed_at_ms.get_view(lane_id) else {
+            continue
+        }
+        if now_ms >= claimed_ms && (now_ms - claimed_ms) >= window_ms {
+            if d.state.lanes.get_view(lane_id) is .Some(rec) {
+                if rec.state == vein_core.LaneState.DoneClaimed && rec.verified && rec.queue == 0u64 {
+                    let close_res: Result<(), RuntimeError> = try {
+                        step_action(mut d, vein_core.Action.ObjectionTimeoutClose(lane_id.clone()))?
+                    }
+                    if close_res is .Ok(()) {
+                        let _ = d.done_claimed_at_ms.remove(lane_id)
+                        persist_snapshot_best_effort(d)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Drains queued messages for `lane_id` strictly serially in FIFO order via `TurnQueue`.
+/// Returns `(last_reply_text, last_stop_reason)` of the most recent completed turn.
+pub fn VeinDaemon.drain_lane_queue(
+    mut d: VeinDaemon,
+    lane_id: str,
+) -> (str, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { RuntimeError } {
+    let last_reply: str = ""
+    let last_stop: str = ""
+
+    loop {
+        let rec: vein_core.LaneRecord = match d.state.lanes.lookup(lane_id) {
+            .Some(r) => r,
+            .None => break,
+        }
+        if rec.state != vein_core.LaneState.Active || rec.active_turn != 0u64 || rec.queue == 0u64 {
+            break
+        }
+        let q: vein_harness.TurnQueue = match d.lane_queues.lookup(lane_id) {
+            .Some(existing) => existing,
+            .None => vein_harness.TurnQueue.new(lane_id, d.config.max_queue),
+        }
+        let next_turn_opt: Option<vein_harness.QueuedTurn> = q.try_start_next()
+        d.lane_queues.insert(lane_id.clone(), move q)
+        let .Some(turn) = next_turn_opt else {
+            break
+        }
+
+        // Formal transition: StartLaneTurn
+        step_action(mut d, vein_core.Action.StartLaneTurn(lane_id.clone()))?
+        pop_lane_pending_prompt(mut d, lane_id)
+        persist_snapshot_best_effort(d)
+
+        let turn_res: Result<vein_harness.TurnOutput, RuntimeError> = try {
+            execute_lane_harness_turn(
+                d.config,
+                d.socket_path,
+                lane_id,
+                rec,
+                turn.prompt,
+                mut d.state,
+                d.writer,
+                d.pending_approvals,
+            )?
+        }
+
+        // Always close out FinishLaneTurn cleanly if still Active with active_turn == 1
+        if d.state.lanes.get_view(lane_id) is .Some(after_rec) {
+            if after_rec.state == vein_core.LaneState.Active && after_rec.active_turn == 1u64 {
+                if after_rec.exec {
+                    step_action(mut d, vein_core.Action.FinishApprovedTool(lane_id.clone()))?
+                } else if after_rec.perm == vein_core.PermState.Pending {
+                    step_action(mut d, vein_core.Action.DenyPermission(lane_id.clone()))?
+                }
+                step_action(mut d, vein_core.Action.FinishLaneTurn(lane_id.clone()))?
+            }
+        }
+
+        // Release TurnQueue active slot
+        if d.lane_queues.lookup(lane_id) is .Some(q2) {
+            let fin_q: Result<(), vein_harness.QueueError> = try {
+                q2.finish_active(turn.seq)?
+            }
+            if fin_q is .Err(_) {
+                let _ = q2.cancel_active()
+            }
+            d.lane_queues.insert(lane_id.clone(), move q2)
+        }
+
+        match turn_res {
+            .Ok(out) => {
+                if !out.session_id.is_empty() {
+                    let sid_res: Result<(), vein_core.TransitionError> = try {
+                        vein_core.set_lane_session_id(mut d.state, lane_id, out.session_id)?
+                    }
+                    if sid_res is .Ok(()) {
+                        persist_snapshot_best_effort(d)
+                    }
+                }
+                last_reply = out.text
+                last_stop = out.stop_reason
+            },
+            .Err(e) => {
+                persist_snapshot_best_effort(d)
+                fail e
+            },
+        }
+    }
+
+    (last_reply, last_stop)
+}
+
+priv fn drain_lead_queue(
+    mut d: VeinDaemon,
+) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { RuntimeError } {
+    let last_reply: str = ""
+    while d.state.lead_queue > 0u64 && d.state.lead_active_turn == 0u64 && !d.lead_queue_texts.is_empty() {
+        let prompt_text: str = d.lead_queue_texts[0u64].clone()
+        let remaining: Vec<str> = if d.lead_queue_texts.len() > 1u64 {
+            d.lead_queue_texts.slice(1u64, d.lead_queue_texts.len())
+        } else {
+            []
+        }
+        d.lead_queue_texts = move remaining
+
+        step_action(mut d, vein_core.Action.LeadStartTurn)?
+        persist_snapshot_best_effort(d)
+        let turn_res: Result<vein_harness.TurnOutput, RuntimeError> = try {
+            execute_lead_harness_turn(d.config, d.socket_path, d.lead_session_id, prompt_text)?
+        }
+        step_action(mut d, vein_core.Action.LeadFinishTurn)?
+
+        match turn_res {
+            .Ok(out) => {
+                if !out.session_id.is_empty() {
+                    d.lead_session_id = out.session_id
+                }
+                last_reply = out.text
+            },
+            .Err(e) => fail e,
+        }
+    }
+    last_reply
+}
+
+priv fn handle_lane_launch(
+    mut d: VeinDaemon,
+    args: vein_ipc.LaneLaunchArgs,
+) -> vein_ipc.IpcResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if args.lane_id.trim().is_empty() || args.harness.trim().is_empty() || args.cwd.trim().is_empty() {
+        return vein_ipc.IpcResponse.err("invalid_arguments", "lane_id, harness, and cwd are required")
+    }
+    let launch_res: Result<(), RuntimeError> = try {
+        step_action(mut d, vein_core.Action.LaunchLane(args.lane_id.clone()))?
+    }
+    if launch_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("invalid_transition", e.describe())
+    }
+
+    let meta = vein_core.LaneMetadata {
+        harness: args.harness.clone(),
+        cwd: args.cwd.clone(),
+        channel_id: args.channel_id.clone(),
+        thread_id: args.thread_id.clone(),
+        permission_profile: args.permission_profile.clone(),
+        model: args.model.clone(),
+        thought_level: args.thought_level.clone(),
+        mode: args.mode.clone(),
+    }
+    let meta_res: Result<(), vein_core.TransitionError> = try {
+        vein_core.set_lane_metadata(mut d.state, args.lane_id, meta)?
+    }
+    if meta_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("metadata_error", e.message)
+    }
+    d.lane_queues.insert(args.lane_id.clone(), vein_harness.TurnQueue.new(args.lane_id, d.config.max_queue))
+    d.lane_pending_prompts.insert(args.lane_id.clone(), [])
+    if !args.thread_id.is_empty() {
+        d.thread_to_lane.insert(thread_route_key(args.channel_id, args.thread_id), args.lane_id.clone())
+    }
+    persist_snapshot_best_effort(d)
+
+    let reply_text: str = ""
+    let stop_reason: str = ""
+    if !args.brief.trim().is_empty() {
+        let enq_res: Result<(), RuntimeError> = try {
+            step_action(mut d, vein_core.Action.EnqueueLaneMsg(args.lane_id.clone()))?
+        }
+        if enq_res is .Err(e) {
+            return vein_ipc.IpcResponse.err("enqueue_failed", e.describe())
+        }
+        if d.lane_queues.lookup(args.lane_id) is .Some(q) {
+            let q_enq: Result<u64, vein_harness.QueueError> = try {
+                q.enqueue("brief", args.brief)?
+            }
+            d.lane_queues.insert(args.lane_id.clone(), move q)
+            if q_enq is .Err(qe) {
+                return vein_ipc.IpcResponse.err("queue_full", "turn queue error: ${qe}")
+            }
+        }
+        push_lane_pending_prompt(mut d, args.lane_id, args.brief)
+        persist_snapshot_best_effort(d)
+        let drain_res: Result<(str, str), RuntimeError> = try {
+            d.drain_lane_queue(args.lane_id)?
+        }
+        match drain_res {
+            .Ok((rt, sr)) => {
+                reply_text = rt
+                stop_reason = sr
+            },
+            .Err(e) => return vein_ipc.IpcResponse.err("harness_error", e.describe()),
+        }
+    }
+
+    let sid: str = match d.state.lanes.get_view(args.lane_id) {
+        .Some(r) => r.session_id.clone(),
+        .None => "",
+    }
+    vein_ipc.IpcResponse.ok_typed(LaneActionResp {
+        lane_id: args.lane_id.clone(),
+        action: "LaunchLane",
+        state: "Active",
+        session_id: sid,
+        reply_text,
+        stop_reason,
+    })
+}
+
+priv fn handle_lane_send(
+    mut d: VeinDaemon,
+    args: vein_ipc.LaneSendArgs,
+) -> vein_ipc.IpcResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(rec) = d.state.lanes.lookup(args.lane_id) else {
+        return vein_ipc.IpcResponse.err("lane_not_found", "lane '${args.lane_id}' does not exist")
+    }
+    if rec.state == vein_core.LaneState.Paused {
+        return vein_ipc.IpcResponse.err("lane_paused", "cannot send to lane '${args.lane_id}' while Paused")
+    }
+    if rec.state == vein_core.LaneState.HumanTakeover {
+        return vein_ipc.IpcResponse.err("lane_taken_over", "cannot send to lane '${args.lane_id}' while under HumanTakeover")
+    }
+    if rec.state != vein_core.LaneState.Active {
+        return vein_ipc.IpcResponse.err("invalid_state", "lane '${args.lane_id}' must be Active to send (current: ${rec.state.as_tla_str()})")
+    }
+
+    let enq_res: Result<(), RuntimeError> = try {
+        step_action(mut d, vein_core.Action.EnqueueLaneMsg(args.lane_id.clone()))?
+    }
+    if enq_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("enqueue_failed", e.describe())
+    }
+    let q: vein_harness.TurnQueue = match d.lane_queues.lookup(args.lane_id) {
+        .Some(existing) => existing,
+        .None => vein_harness.TurnQueue.new(args.lane_id, d.config.max_queue),
+    }
+    let q_res: Result<u64, vein_harness.QueueError> = try {
+        q.enqueue("ipc-${d.state.seq}", args.text)?
+    }
+    d.lane_queues.insert(args.lane_id.clone(), move q)
+    if q_res is .Err(qe) {
+        return vein_ipc.IpcResponse.err("queue_full", "turn queue error: ${qe}")
+    }
+    push_lane_pending_prompt(mut d, args.lane_id, args.text)
+    persist_snapshot_best_effort(d)
+
+    let drain_res: Result<(str, str), RuntimeError> = try {
+        d.drain_lane_queue(args.lane_id)?
+    }
+    match drain_res {
+        .Ok((reply_text, stop_reason)) => {
+            let sid: str = match d.state.lanes.get_view(args.lane_id) {
+                .Some(r) => r.session_id.clone(),
+                .None => "",
+            }
+            vein_ipc.IpcResponse.ok_typed(LaneActionResp {
+                lane_id: args.lane_id.clone(),
+                action: "LaneSend",
+                state: "Active",
+                session_id: sid,
+                reply_text,
+                stop_reason,
+            })
+        },
+        .Err(e) => vein_ipc.IpcResponse.err("harness_error", e.describe()),
+    }
+}
+
+priv fn handle_lane_status(
+    d: VeinDaemon,
+    args: vein_ipc.LaneStatusArgs,
+) -> vein_ipc.IpcResponse {
+    match args.target_lane() {
+        .Some(lane_id) => {
+            let .Some(rec) = d.state.lanes.get_view(lane_id) else {
+                return vein_ipc.IpcResponse.err("lane_not_found", "lane '${lane_id}' does not exist")
+            }
+            vein_ipc.IpcResponse.ok_typed(lane_summary_of(lane_id, rec))
+        },
+        .None => {
+            let items: Vec<LaneSummaryItem> = []
+            for lane_id in d.state.sorted_lane_ids() {
+                if d.state.lanes.get_view(lane_id) is .Some(rec) {
+                    items.push(lane_summary_of(lane_id, rec))
+                }
+            }
+            vein_ipc.IpcResponse.ok_typed(AllLanesStatusResp {
+                daemon_state: d.state.daemon_state.as_tla_str(),
+                lead_active_turn: d.state.lead_active_turn,
+                lead_queue: d.state.lead_queue,
+                seq: d.state.seq,
+                lanes: move items,
+            })
+        },
+    }
+}
+
+priv fn handle_lane_pause(
+    mut d: VeinDaemon,
+    args: vein_ipc.LanePauseArgs,
+) -> vein_ipc.IpcResponse needs { std.sys.Fs, std.sys.Clock } {
+    let is_takeover: bool = args.reason.starts_with(TAKEOVER_REASON_PREFIX)
+    let clean_reason: str = if is_takeover {
+        let raw_bytes: [u8] = std.bytes.of_str(args.reason)
+        std.text.from_utf8_lossy(raw_bytes[TAKEOVER_REASON_PREFIX.len()..raw_bytes.len()])
+    } else {
+        args.reason.clone()
+    }
+
+    let action: vein_core.Action = if is_takeover {
+        vein_core.Action.HumanTakeover(args.lane_id.clone())
+    } else {
+        vein_core.Action.PauseLane(args.lane_id.clone())
+    }
+    let act_name: str = action.name()
+    let step_res: Result<(), RuntimeError> = try {
+        step_action(mut d, action)?
+    }
+    if step_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("invalid_transition", e.describe())
+    }
+
+    if d.lane_queues.lookup(args.lane_id) is .Some(q) {
+        let _ = q.cancel_active()
+        d.lane_queues.insert(args.lane_id.clone(), move q)
+    }
+    if !clean_reason.is_empty() {
+        let prev_ev: str = match d.state.lanes.get_view(args.lane_id) {
+            .Some(r) => r.last_evidence.clone(),
+            .None => "",
+        }
+        set_notes_if_exists(mut d, args.lane_id, clean_reason, prev_ev)
+    }
+    persist_snapshot_best_effort(d)
+
+    let next_state: str = if is_takeover { "HumanTakeover" } else { "Paused" }
+    vein_ipc.IpcResponse.ok_typed(LaneActionResp {
+        lane_id: args.lane_id.clone(),
+        action: act_name,
+        state: next_state,
+        note: clean_reason,
+    })
+}
+
+priv fn handle_lane_resume(
+    mut d: VeinDaemon,
+    args: vein_ipc.LaneResumeArgs,
+) -> vein_ipc.IpcResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(rec) = d.state.lanes.lookup(args.lane_id) else {
+        return vein_ipc.IpcResponse.err("lane_not_found", "lane '${args.lane_id}' does not exist")
+    }
+    // State-aware resume: Paused -> ResumeLane, HumanTakeover -> HandBackToDaemon
+    let action: vein_core.Action = if rec.state == vein_core.LaneState.Paused {
+        vein_core.Action.ResumeLane(args.lane_id.clone())
+    } else if rec.state == vein_core.LaneState.HumanTakeover {
+        vein_core.Action.HandBackToDaemon(args.lane_id.clone())
+    } else {
+        return vein_ipc.IpcResponse.err(
+            "invalid_transition",
+            "lane '${args.lane_id}' must be Paused or HumanTakeover to resume (current: ${rec.state.as_tla_str()})",
+        )
+    }
+    let act_name: str = action.name()
+    let step_res: Result<(), RuntimeError> = try {
+        step_action(mut d, action)?
+    }
+    if step_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("invalid_transition", e.describe())
+    }
+    if !args.reason.is_empty() {
+        set_notes_if_exists(mut d, args.lane_id, args.reason, rec.last_evidence)
+    }
+    persist_snapshot_best_effort(d)
+
+    // Drain any queued inbound messages that arrived while paused or taken over
+    let reply_text: str = ""
+    let stop_reason: str = ""
+    let drain_res: Result<(str, str), RuntimeError> = try {
+        d.drain_lane_queue(args.lane_id)?
+    }
+    if drain_res is .Ok((rt, sr)) {
+        reply_text = rt
+        stop_reason = sr
+    }
+
+    let sid: str = match d.state.lanes.get_view(args.lane_id) {
+        .Some(r) => r.session_id.clone(),
+        .None => "",
+    }
+    vein_ipc.IpcResponse.ok_typed(LaneActionResp {
+        lane_id: args.lane_id.clone(),
+        action: act_name,
+        state: "Active",
+        session_id: sid,
+        reply_text,
+        stop_reason,
+        note: args.reason.clone(),
+    })
+}
+
+priv fn handle_lane_claim_done(
+    mut d: VeinDaemon,
+    args: vein_ipc.LaneClaimDoneArgs,
+) -> vein_ipc.IpcResponse needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(rec_before) = d.state.lanes.lookup(args.lane_id) else {
+        return vein_ipc.IpcResponse.err("lane_not_found", "lane '${args.lane_id}' does not exist")
+    }
+    let claim_res: Result<(), RuntimeError> = try {
+        step_action(mut d, vein_core.Action.ClaimDone(args.lane_id.clone()))?
+    }
+    if claim_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("invalid_transition", e.describe())
+    }
+    set_notes_if_exists(mut d, args.lane_id, rec_before.last_reason, args.evidence)
+    persist_snapshot_best_effort(d)
+
+    let hook_stdout: str = ""
+    if d.config.hooks.verify_done is .Some(hook_spec) {
+        let cmd: Vec<str> = [hook_spec.command.clone()]
+        for a in hook_spec.args {
+            cmd.push(a.clone())
+        }
+        let hook_cwd: str = if !rec_before.cwd.is_empty() { rec_before.cwd } else { d.config.lead.cwd }
+        let req = vein_hooks.VerifyDoneRequest {
+            lane_id: args.lane_id.clone(),
+            summary: args.evidence.clone(),
+            cwd: hook_cwd.clone(),
+        }
+        let outcome = vein_hooks.run_verify_done(cmd, hook_cwd, req, hook_spec.timeout_ms)
+        match outcome {
+            .Passed { stdout } => {
+                hook_stdout = stdout
+            },
+            .Failed { reason, exit_code, .. } => {
+                let fail_res: Result<(), RuntimeError> = try {
+                    step_action(mut d, vein_core.Action.VerifyDoneFail(args.lane_id.clone()))?
+                }
+                if fail_res is .Err(fe) {
+                    let _ = fe.describe()
+                }
+                set_notes_if_exists(mut d, args.lane_id, reason, args.evidence)
+                persist_snapshot_best_effort(d)
+                return vein_ipc.IpcResponse.err(
+                    "verify_done_failed",
+                    "verify_done hook blocked close (exit ${exit_code}): ${reason}",
+                )
+            },
+        }
+    }
+
+    let pass_res: Result<(), RuntimeError> = try {
+        step_action(mut d, vein_core.Action.VerifyDonePass(args.lane_id.clone()))?
+    }
+    if pass_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("invalid_transition", e.describe())
+    }
+    d.done_claimed_at_ms.insert(args.lane_id.clone(), vein_journal.clock_now_ms())
+    persist_snapshot_best_effort(d)
+
+    vein_ipc.IpcResponse.ok_typed(LaneActionResp {
+        lane_id: args.lane_id.clone(),
+        action: "VerifyDonePass",
+        state: "DoneClaimed",
+        verified: true,
+        stdout: hook_stdout,
+    })
+}
+
+priv fn handle_lane_object_done(
+    mut d: VeinDaemon,
+    args: vein_ipc.LaneObjectDoneArgs,
+) -> vein_ipc.IpcResponse needs { std.sys.Fs, std.sys.Clock } {
+    let step_res: Result<(), RuntimeError> = try {
+        step_action(mut d, vein_core.Action.ObjectDone(args.lane_id.clone()))?
+    }
+    if step_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("invalid_transition", e.describe())
+    }
+    let _ = d.done_claimed_at_ms.remove(args.lane_id)
+    let prev_ev: str = match d.state.lanes.get_view(args.lane_id) {
+        .Some(r) => r.last_evidence.clone(),
+        .None => "",
+    }
+    set_notes_if_exists(mut d, args.lane_id, args.reason, prev_ev)
+    persist_snapshot_best_effort(d)
+
+    vein_ipc.IpcResponse.ok_typed(LaneActionResp {
+        lane_id: args.lane_id.clone(),
+        action: "ObjectDone",
+        state: "Active",
+        verified: false,
+        note: args.reason.clone(),
+    })
+}
+
+priv fn handle_lane_close(
+    mut d: VeinDaemon,
+    args: vein_ipc.LaneCloseArgs,
+) -> vein_ipc.IpcResponse needs { std.sys.Fs, std.sys.Clock } {
+    // Strictly dispatch ApproveClose ONLY; ObjectionTimeoutClose is internal timer-driven.
+    let step_res: Result<(), RuntimeError> = try {
+        step_action(mut d, vein_core.Action.ApproveClose(args.lane_id.clone()))?
+    }
+    if step_res is .Err(e) {
+        return vein_ipc.IpcResponse.err("invalid_transition", e.describe())
+    }
+    let _ = d.done_claimed_at_ms.remove(args.lane_id)
+    if !args.note.is_empty() {
+        let prev_ev: str = match d.state.lanes.get_view(args.lane_id) {
+            .Some(r) => r.last_evidence.clone(),
+            .None => "",
+        }
+        set_notes_if_exists(mut d, args.lane_id, args.note, prev_ev)
+    }
+    persist_snapshot_best_effort(d)
+
+    vein_ipc.IpcResponse.ok_typed(LaneActionResp {
+        lane_id: args.lane_id.clone(),
+        action: "ApproveClose",
+        state: "Closed",
+        verified: true,
+        close_auth: "Approved",
+        note: args.note.clone(),
+    })
+}
+
+priv fn handle_messenger_reply(
+    mut d: VeinDaemon,
+    args: vein_ipc.MessengerReplyArgs,
+) -> vein_ipc.IpcResponse needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let delivery_res: Result<DeliveryResult, RuntimeError> = try {
+        deliver_outbound_reply(
+            d.config,
+            d.dry_run,
+            mut d.dry_run_replies,
+            ReplyTarget {
+                channel_id: args.channel_id.clone(),
+                thread_id: args.thread_id.clone(),
+                lane_id: args.lane_id.clone(),
+            },
+            args.text,
+        )?
+    }
+    match delivery_res {
+        .Ok(res) => vein_ipc.IpcResponse.ok_typed(res),
+        .Err(RuntimeError.PrePostRejected { reason }) => vein_ipc.IpcResponse.err("pre_post_rejected", reason),
+        .Err(e) => vein_ipc.IpcResponse.err("channel_delivery_failed", e.describe()),
+    }
+}
+
+priv fn handle_daemon_health(d: VeinDaemon) -> vein_ipc.IpcResponse needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let uptime_secs: u64 = if now_ns >= d.started_ns {
+        (now_ns - d.started_ns) / 1_000_000_000u64
+    } else {
+        0u64
+    }
+    let active_lanes: u64 = 0u64
+    for lane_id in d.state.sorted_lane_ids() {
+        if d.state.lanes.get_view(lane_id) is .Some(rec) {
+            if rec.state is .Active | .DoneClaimed {
+                active_lanes = active_lanes + 1u64
+            }
+        }
+    }
+    let lead_state: str = if d.state.lead_active_turn > 0u64 { "running" } else { "idle" }
+    vein_ipc.IpcResponse.ok_typed(vein_ipc.DaemonHealthResult {
+        status: "ok",
+        uptime_secs,
+        active_lanes,
+        lead_state,
+    })
+}
+
+/// Dispatches all 10 `vein_ipc.IpcRequest` variants against `d`.
+pub fn VeinDaemon.handle_ipc_request(
+    mut d: VeinDaemon,
+    req: vein_ipc.IpcRequest,
+) -> vein_ipc.IpcResponse needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    d.check_objection_timeouts()
+    match req {
+        .DaemonHealth(_) => handle_daemon_health(d),
+        .LaneLaunch(a) => handle_lane_launch(mut d, a),
+        .LaneSend(a) => handle_lane_send(mut d, a),
+        .LaneStatus(a) => handle_lane_status(d, a),
+        .LanePause(a) => handle_lane_pause(mut d, a),
+        .LaneResume(a) => handle_lane_resume(mut d, a),
+        .LaneClaimDone(a) => handle_lane_claim_done(mut d, a),
+        .LaneObjectDone(a) => handle_lane_object_done(mut d, a),
+        .LaneClose(a) => handle_lane_close(mut d, a),
+        .MessengerReply(a) => handle_messenger_reply(mut d, a),
+    }
+}
+
+/// Routes a normalized inbound Slack or Discord event:
+/// - Deduplicates by `event_id` via `EventDeduper` (0 duplicate turns on reconnect).
+/// - Approval button clicks populate `pending_approvals` (and ACK Discord interactions).
+/// - Thread replies for a registered lane enqueue onto that lane's serialized queue (starting turns
+///   only when `Active`, never when `Paused` or `HumanTakeover`).
+/// - Mentions / DMs outside a lane thread route to the Lead queue.
+pub fn VeinDaemon.handle_channel_event(
+    mut d: VeinDaemon,
+    ev: vein_channel.InboundEvent,
+) -> bool needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !d.deduper.check_and_record(ev.event_id()) {
+        return false
+    }
+    d.check_objection_timeouts()
+    match ev {
+        .ApprovalAction { request_id, approved, platform, interaction_id, interaction_token, .. } => {
+            d.pending_approvals.insert(request_id.clone(), .Some(approved))
+            if platform == vein_channel.Platform.Discord
+                && !d.dry_run
+                && !interaction_id.is_empty()
+                && !interaction_token.is_empty()
+            {
+                let ack_text: str = if approved { "Approved." } else { "Denied." }
+                let ack_res: Result<(), vein_channel.ChannelError> = try {
+                    vein_channel.discord_ack_interaction(interaction_id, interaction_token, ack_text)?
+                }
+                if ack_res is .Err(ae) {
+                    let _ = ae
+                }
+            }
+            true
+        },
+        .Message { channel_id, thread_id, message_id, text, is_mention, is_dm, .. } => {
+            // 1. Check whether this thread belongs to a worker lane
+            if !thread_id.is_empty() {
+                let route_k: str = thread_route_key(channel_id, thread_id)
+                if d.thread_to_lane.lookup(route_k) is .Some(lane_id) {
+                    if d.state.lanes.lookup(lane_id) is .Some(rec) {
+                        if rec.state is .Active | .Paused | .HumanTakeover | .DoneClaimed {
+                            let enq_res: Result<(), RuntimeError> = try {
+                                step_action(mut d, vein_core.Action.EnqueueLaneMsg(lane_id.clone()))?
+                            }
+                            if enq_res is .Ok(()) {
+                                let q: vein_harness.TurnQueue = match d.lane_queues.lookup(lane_id) {
+                                    .Some(existing) => existing,
+                                    .None => vein_harness.TurnQueue.new(lane_id, d.config.max_queue),
+                                }
+                                let q_enq: Result<u64, vein_harness.QueueError> = try {
+                                    q.enqueue(message_id, text)?
+                                }
+                                d.lane_queues.insert(lane_id.clone(), move q)
+                                if q_enq is .Ok(_) {
+                                    push_lane_pending_prompt(mut d, lane_id, text)
+                                    persist_snapshot_best_effort(d)
+                                }
+                                if q_enq is .Ok(_) && rec.state == vein_core.LaneState.Active {
+                                    let drain_res: Result<(str, str), RuntimeError> = try {
+                                        d.drain_lane_queue(lane_id)?
+                                    }
+                                    if drain_res is .Ok((reply_text, _)) {
+                                        if !reply_text.trim().is_empty() {
+                                            let del_res: Result<DeliveryResult, RuntimeError> = try {
+                                                deliver_outbound_reply(
+                                                    d.config,
+                                                    d.dry_run,
+                                                    mut d.dry_run_replies,
+                                                    ReplyTarget {
+                                                        channel_id: channel_id.clone(),
+                                                        thread_id: thread_id.clone(),
+                                                        lane_id: lane_id.clone(),
+                                                    },
+                                                    reply_text,
+                                                )?
+                                            }
+                                            if del_res is .Err(de) {
+                                                let _ = de.describe()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+
+            // 2. Owner/lead mention or DM routes to Lead queue
+            if is_mention || is_dm {
+                let enq_res: Result<(), RuntimeError> = try {
+                    step_action(mut d, vein_core.Action.LeadEnqueue)?
+                }
+                if enq_res is .Ok(()) {
+                    d.lead_queue_texts.push(text.clone())
+                    persist_snapshot_best_effort(d)
+                    let lead_res: Result<str, RuntimeError> = try {
+                        drain_lead_queue(mut d)?
+                    }
+                    if lead_res is .Ok(reply_text) {
+                        if !reply_text.trim().is_empty() {
+                            let reply_thread: str = if !thread_id.is_empty() { thread_id } else { message_id }
+                            let del_res: Result<DeliveryResult, RuntimeError> = try {
+                                deliver_outbound_reply(
+                                    d.config,
+                                    d.dry_run,
+                                    mut d.dry_run_replies,
+                                    ReplyTarget {
+                                        channel_id: channel_id.clone(),
+                                        thread_id: reply_thread.clone(),
+                                        lane_id: "",
+                                    },
+                                    reply_text,
+                                )?
+                            }
+                            if del_res is .Err(de) {
+                                let _ = de.describe()
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            false
+        },
+    }
+}
+
+priv fn build_slack_config(ch: vein_core.ChannelConfig) -> Option<vein_channel.SlackConfig> needs { std.sys.Env } {
+    if !ch.enabled || ch.platform != "slack" {
+        return .None
+    }
+    let bot_token: str = if !ch.bot_token_env.is_empty() { std.sys.Env.var(ch.bot_token_env) ?? "" } else { "" }
+    let app_token: str = if !ch.app_token_env.is_empty() { std.sys.Env.var(ch.app_token_env) ?? "" } else { "" }
+    if bot_token.is_empty() || app_token.is_empty() {
+        return .None
+    }
+    .Some(vein_channel.SlackConfig {
+        bot_token,
+        app_token,
+        bot_user_id: ch.bot_user_id.clone(),
+    })
+}
+
+priv fn build_discord_config(ch: vein_core.ChannelConfig) -> Option<vein_channel.DiscordConfig> needs { std.sys.Env } {
+    if !ch.enabled || ch.platform != "discord" {
+        return .None
+    }
+    let bot_token: str = if !ch.bot_token_env.is_empty() { std.sys.Env.var(ch.bot_token_env) ?? "" } else { "" }
+    if bot_token.is_empty() {
+        return .None
+    }
+    .Some(vein_channel.DiscordConfig {
+        bot_token,
+        bot_user_id: ch.bot_user_id.clone(),
+        intents: ch.intents,
+    })
+}
+
+/// Waits for either an incoming Unix IPC connection, an immediate wake notification on `wake_ch`
+/// (triggered by inbound Slack/Discord events), or `timeout_ns` elapsed (for periodic timer ticks).
+/// Uses Blood's structured `scope_token().cancel()` so `std.sys.Unix.accept` wakes cleanly with
+/// `ECANCELED` on the owning thread without moving `std.sys.Unix` into a worker `fork`.
+priv fn accept_ipc_or_wake(
+    server: vein_ipc.IpcServer,
+    wake_ch: std.sync.Channel<bool>,
+    timeout_ns: u64,
+) -> Option<vein_ipc.IpcConnection>
+    needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks }
+    fails { vein_ipc.IpcError } {
+    let out_conn: Option<vein_ipc.IpcConnection> = .None
+    let out_err: Option<vein_ipc.IpcError> = .None
+    scope {
+        let tok = std.tasks.scope_token()
+        scope {
+            let waker = fork {
+                let _ = wake_ch.recv_timeout(timeout_ns)
+                tok.cancel()
+            }
+            let res: Result<vein_ipc.IpcConnection, vein_ipc.IpcError> = try {
+                server.accept_request()?
+            }
+            std.tasks.Task.cancel(move waker)
+            match move res {
+                .Ok(conn) => {
+                    let prev = std.mem.replace(mut out_conn, .Some(move conn))
+                    match move prev {
+                        .Some(old) => vein_ipc.IpcConnection.close_quiet(move old),
+                        .None => (),
+                    }
+                },
+                .Err(vein_ipc.IpcError.Io { kind, message }) => {
+                    match kind {
+                        std.sys.IoKind.Other { code } => {
+                            if code != std.os.ECANCELED {
+                                out_err = .Some(vein_ipc.IpcError.Io { kind, message: message.clone() })
+                            }
+                        },
+                        _ => {
+                            out_err = .Some(vein_ipc.IpcError.Io { kind, message: message.clone() })
+                        },
+                    }
+                },
+                .Err(e) => {
+                    out_err = .Some(vein_ipc.IpcError.Io { kind: std.sys.IoKind.Invalid, message: e.describe() })
+                },
+            }
+        }
+    }
+    match move out_conn {
+        .Some(conn) => .Some(move conn),
+        .None => {
+            if out_err is .Some(e) {
+                fail e
+            }
+            .None
+        },
+    }
+}
+
+priv fn drain_channel_events(
+    mut daemon: VeinDaemon,
+    ev_ch: std.sync.Channel<vein_channel.InboundEvent>,
+) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    while true {
+        match ev_ch.try_recv() {
+            .Ok(ev) => {
+                let _ = daemon.handle_channel_event(ev)
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Runs the live Unix socket IPC server (and enabled Slack/Discord WebSocket runners when not dry-run).
+/// If `max_requests > 0`, exits cleanly after serving `max_requests` IPC calls (used by `--once` and tests).
+/// Inbound Slack/Discord events wake the accept loop immediately via `wake_ch`, and a 250 ms timeout
+/// keeps `check_objection_timeouts()` ticking even when the daemon is idle.
+pub fn run_daemon_server(
+    cfg: vein_core.VeinConfig,
+    socket_path: str,
+    dry_run: bool,
+    max_requests: u64,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    http.HostLookup,
+    http.Client,
+    std.tasks.Tasks,
+} fails { DaemonError } {
+    let daemon = VeinDaemon.start(cfg, socket_path, dry_run)?
+    let server = vein_ipc.IpcServer.bind(socket_path) catch {
+        e => fail DaemonError.Ipc { message: e.describe() }
+    }
+    defer vein_ipc.IpcServer.close(move server)
+
+    let slack_cfgs: Vec<vein_channel.SlackConfig> = []
+    let discord_cfgs: Vec<vein_channel.DiscordConfig> = []
+    if !dry_run && max_requests == 0u64 {
+        for ch in cfg.channels {
+            if build_slack_config(ch) is .Some(sc) {
+                slack_cfgs.push(sc)
+            }
+            if build_discord_config(ch) is .Some(dc) {
+                discord_cfgs.push(dc)
+            }
+        }
+    }
+
+    let ev_ch = std.sync.Channel.new<vein_channel.InboundEvent>(256u64)
+    let wake_ch = std.sync.Channel.new<bool>(1u64)
+    let stop_flag = std.sync.Atomic.new(false)
+    let poll_interval_ns: u64 = 250_000_000u64
+
+    scope {
+        let channel_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for i in 0u64..slack_cfgs.len() {
+            let t = fork {
+                let runner = vein_channel.SlackSocketRunner.new(slack_cfgs[i])
+                let _ = runner.run(|ev: vein_channel.InboundEvent| -> bool {
+                    if stop_flag.load(std.sync.Ordering.Acquire) {
+                        return false
+                    }
+                    let _ = ev_ch.try_send(ev.clone())
+                    let _ = wake_ch.try_send(true)
+                    true
+                })
+            }
+            channel_tasks.push(move t)
+        }
+        for i in 0u64..discord_cfgs.len() {
+            let t = fork {
+                let runner = vein_channel.DiscordGatewayRunner.new(discord_cfgs[i])
+                let _ = runner.run(|ev: vein_channel.InboundEvent| -> bool {
+                    if stop_flag.load(std.sync.Ordering.Acquire) {
+                        return false
+                    }
+                    let _ = ev_ch.try_send(ev.clone())
+                    let _ = wake_ch.try_send(true)
+                    true
+                })
+            }
+            channel_tasks.push(move t)
+        }
+
+        let served: u64 = 0u64
+        while !stop_flag.load(std.sync.Ordering.Acquire) {
+            drain_channel_events(mut daemon, ev_ch)
+            daemon.check_objection_timeouts()
+
+            let conn_res: Result<Option<vein_ipc.IpcConnection>, vein_ipc.IpcError> = try {
+                accept_ipc_or_wake(server, wake_ch, poll_interval_ns)?
+            }
+            match move conn_res {
+                .Ok(.Some(conn)) => {
+                    let req = conn.request.clone()
+                    let resp = daemon.handle_ipc_request(req)
+                    let reply_res: Result<(), vein_ipc.IpcError> = try {
+                        vein_ipc.IpcConnection.reply(move conn, resp)?
+                    }
+                    if reply_res is .Err(re) {
+                        std.sys.Stdio.eprintln("vein daemon: ipc reply error: ${re.describe()}")
+                    }
+                    drain_channel_events(mut daemon, ev_ch)
+                    served = served + 1u64
+                    if max_requests > 0u64 && served >= max_requests {
+                        break
+                    }
+                },
+                .Ok(.None) => {
+                    // Woken by inbound Slack/Discord event or 250 ms objection-timeout tick
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vein daemon: ipc accept error: ${e.describe()}")
+                    if max_requests > 0u64 {
+                        break
+                    }
+                },
+            }
+        }
+
+        stop_flag.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close(wake_ch)
+        std.sync.Channel.close(ev_ch)
+        for t in move channel_tasks {
+            std.tasks.Task.cancel(move t)
+        }
+    }
+    std.sync.Channel.release(move wake_ch)
+    std.sync.Channel.release(move ev_ch)
+    let _ = std.sync.Atomic.into_inner(move stop_flag)
+}

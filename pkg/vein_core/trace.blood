@@ -1,0 +1,148 @@
+namespace vein_core
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, b: bool) {
+    if b {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+/// Encode `state` as a single NDJSON line compatible with `tla-blood -trace`.
+/// Includes all 10 required TLA+ variables (with deterministic sorted lane keys,
+/// zero JSON `null` values, and integer-only numeric fields) plus ignored
+/// journal metadata (`seq`, `ts`, `action`, and optional `lane`).
+pub fn encode_trace_line(
+    state: EngineState,
+    action_name: str,
+    lane_opt: Option<str>,
+    ts_ms: u64,
+) -> str {
+    let ids = state.sorted_lane_ids()
+    let out = std.bytes.Bytes.with_capacity(512u64)
+
+    out.push_str("{\"seq\":")
+    out.push_u64(state.seq)
+    out.push_str(",\"ts\":")
+    out.push_u64(ts_ms)
+    out.push_str(",\"action\":")
+    push_json_str(mut out, action_name)
+    if lane_opt is .Some(lane_id) {
+        if !lane_id.is_empty() {
+            out.push_str(",\"lane\":")
+            push_json_str(mut out, lane_id)
+        }
+    }
+
+    out.push_str(",\"daemonState\":")
+    push_json_str(mut out, state.daemon_state.as_tla_str())
+    out.push_str(",\"leadActiveTurn\":")
+    out.push_u64(state.lead_active_turn)
+    out.push_str(",\"leadQueue\":")
+    out.push_u64(state.lead_queue)
+
+    // laneState
+    out.push_str(",\"laneState\":{")
+    let first = true
+    for lane_id in ids {
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_json_str(mut out, lane_id)
+            out.push_byte(58u8)
+            push_json_str(mut out, rec.state.as_tla_str())
+        }
+    }
+    out.push_byte(125u8)
+
+    // laneActiveTurn
+    out.push_str(",\"laneActiveTurn\":{")
+    first = true
+    for lane_id in ids {
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_json_str(mut out, lane_id)
+            out.push_byte(58u8)
+            out.push_u64(rec.active_turn)
+        }
+    }
+    out.push_byte(125u8)
+
+    // laneQueue
+    out.push_str(",\"laneQueue\":{")
+    first = true
+    for lane_id in ids {
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_json_str(mut out, lane_id)
+            out.push_byte(58u8)
+            out.push_u64(rec.queue)
+        }
+    }
+    out.push_byte(125u8)
+
+    // lanePerm
+    out.push_str(",\"lanePerm\":{")
+    first = true
+    for lane_id in ids {
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_json_str(mut out, lane_id)
+            out.push_byte(58u8)
+            push_json_str(mut out, rec.perm.as_tla_str())
+        }
+    }
+    out.push_byte(125u8)
+
+    // laneExec
+    out.push_str(",\"laneExec\":{")
+    first = true
+    for lane_id in ids {
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_json_str(mut out, lane_id)
+            out.push_byte(58u8)
+            push_bool(mut out, rec.exec)
+        }
+    }
+    out.push_byte(125u8)
+
+    // laneVerified
+    out.push_str(",\"laneVerified\":{")
+    first = true
+    for lane_id in ids {
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_json_str(mut out, lane_id)
+            out.push_byte(58u8)
+            push_bool(mut out, rec.verified)
+        }
+    }
+    out.push_byte(125u8)
+
+    // laneCloseAuth
+    out.push_str(",\"laneCloseAuth\":{")
+    first = true
+    for lane_id in ids {
+        if state.lanes.get_view(lane_id) is .Some(rec) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            push_json_str(mut out, lane_id)
+            out.push_byte(58u8)
+            push_json_str(mut out, rec.close_auth.as_tla_str())
+        }
+    }
+    out.push_str("}}")
+
+    // All bytes pushed above are guaranteed valid UTF-8.
+    std.bytes.Bytes.into_str_lossy(move out)
+}

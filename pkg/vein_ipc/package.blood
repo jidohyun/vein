@@ -1,0 +1,10 @@
+Package {
+    name: "vein_ipc"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Stdio, .Clock]
+    test_caps: [.Env, .Fs, .Net, .Stdio, .Clock]
+    deps: [
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "vein_journal"
+    version: "0.1.0"
+    caps: [.Fs, .Clock]
+    test_caps: [.Env, .Fs, .Clock, .Process]
+    deps: [
+        Dep { name: "vein_core", source: .Path { path: "../vein_core" }, caps: [] }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

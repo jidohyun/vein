@@ -1,0 +1,83 @@
+# vein quickstart configuration (5-minute setup)
+# Validate with: ./vein config check --config examples/vein.quickstart.toml
+
+socket_path = "/tmp/vein.sock"
+data_dir = ".vein"
+max_queue = 16
+idle_timeout_secs = 300
+objection_window_secs = 300
+
+[lead]
+harness = "agy-lead"
+cwd = "."
+model = "gemini-4-carbon"
+thought_level = "high"
+mode = "default"
+permission_profile = "read_only"
+
+[[harnesses]]
+name = "agy-lead"
+kind = "acp"
+preset = "agy"
+model = "gemini-4-carbon"
+thought_level = "high"
+mode = "default"
+idle_timeout_secs = 300
+env_strip = ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"]
+
+[[harnesses]]
+name = "claude-worker"
+kind = "cli_ndjson"
+preset = "claude"
+idle_timeout_secs = 180
+
+[[channels]]
+name = "team-slack"
+platform = "slack"
+enabled = true
+bot_token_env = "SLACK_BOT_TOKEN"
+app_token_env = "SLACK_APP_TOKEN"
+bot_user_id = ""
+allowed_channels = []
+
+[[channels]]
+name = "team-discord"
+platform = "discord"
+enabled = false
+bot_token_env = "DISCORD_BOT_TOKEN"
+bot_user_id = ""
+allowed_channels = []
+intents = 37377
+
+[[permissions]]
+profile = "read_only"
+role = "lead"
+default_decision = "deny"
+allow_tools = [
+  "read_file",
+  "list_dir",
+  "grep_search",
+  "lane_launch",
+  "lane_send",
+  "lane_status",
+  "lane_pause",
+  "lane_resume",
+  "lane_object_done",
+  "lane_close",
+  "messenger_reply",
+]
+deny_tools = ["write_file", "edit_file", "run_command"]
+ask_tools = []
+
+[[permissions]]
+profile = "workspace_write"
+role = "worker"
+default_decision = "ask"
+allow_tools = ["read_file", "list_dir", "grep_search", "write_file", "edit_file"]
+deny_tools = []
+ask_tools = ["run_command"]
+
+[hooks.verify_done]
+command = "./examples/hooks/verify-done.sh"
+args = []
+timeout_ms = 30000

@@ -1,0 +1,323 @@
+namespace vein_ipc
+
+/// MCP server implementation name advertised in `initialize`.
+pub const MCP_SERVER_NAME: str = "vein"
+
+/// MCP server version advertised in `initialize`.
+pub const MCP_SERVER_VERSION: str = "0.1.0"
+
+/// Total number of control-plane tools exposed by `vein mcp`.
+pub const MCP_TOOL_COUNT: u64 = 9u64
+
+priv fn parse_tool_schema(tool_name: str, raw: str) -> mcp.Schema fails { IpcError } {
+    mcp.Schema.parse(raw) catch {
+        e => fail IpcError.Mcp { message: "invalid schema for $tool_name: ${e.message}" }
+    }
+}
+
+/// Builds the validated MCP tool catalog containing all 9 vein control-plane tools.
+/// Every tool schema is parsed and validated via `mcp.Schema.parse`.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { IpcError } {
+    let tools: Vec<mcp.Tool> = []
+
+    let launch_schema = parse_tool_schema(
+        "lane_launch",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string","minLength":1,"maxLength":64},"harness":{"type":"string","minLength":1},"cwd":{"type":"string","minLength":1},"thread_id":{"type":"string"},"channel_id":{"type":"string"},"brief":{"type":"string"},"model":{"type":"string"},"thought_level":{"type":"string"},"mode":{"type":"string"},"permission_profile":{"type":"string"}},"required":["lane_id","harness","cwd"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "lane_launch",
+        "Register and launch a new worker lane bound to a configured harness and working directory.",
+        move launch_schema,
+    ))
+
+    let send_schema = parse_tool_schema(
+        "lane_send",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string","minLength":1},"text":{"type":"string","minLength":1}},"required":["lane_id","text"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "lane_send",
+        "Enqueue a message for a worker lane. Turns are strictly serialized FIFO by the daemon.",
+        move send_schema,
+    ))
+
+    let status_schema = parse_tool_schema(
+        "lane_status",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string"}},"additionalProperties":false}"#,
+    )?
+    tools.push(
+        mcp.Tool.new(
+            "lane_status",
+            "Read current daemon and lane state (omit lane_id or pass empty string for all lanes plus lead summary).",
+            move status_schema,
+        ).with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(true),
+            idempotent_hint: .Some(true),
+        }),
+    )
+
+    let pause_schema = parse_tool_schema(
+        "lane_pause",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string","minLength":1},"reason":{"type":"string"}},"required":["lane_id"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "lane_pause",
+        "Pause an active worker lane and cancel any in-flight turn.",
+        move pause_schema,
+    ))
+
+    let resume_schema = parse_tool_schema(
+        "lane_resume",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string","minLength":1},"reason":{"type":"string"}},"required":["lane_id"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "lane_resume",
+        "Resume a paused worker lane so queued turns can proceed.",
+        move resume_schema,
+    ))
+
+    let claim_done_schema = parse_tool_schema(
+        "lane_claim_done",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string","minLength":1},"evidence":{"type":"string","minLength":1}},"required":["lane_id","evidence"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "lane_claim_done",
+        "Claim that a worker lane has finished its task and run the deterministic verify_done hook.",
+        move claim_done_schema,
+    ))
+
+    let object_done_schema = parse_tool_schema(
+        "lane_object_done",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string","minLength":1},"reason":{"type":"string","minLength":1}},"required":["lane_id","reason"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "lane_object_done",
+        "Object to a lane's done claim, returning it to Active state and resetting verification.",
+        move object_done_schema,
+    ))
+
+    let close_schema = parse_tool_schema(
+        "lane_close",
+        r#"{"type":"object","properties":{"lane_id":{"type":"string","minLength":1},"note":{"type":"string"}},"required":["lane_id"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "lane_close",
+        "Approve close of a verified DoneClaimed lane (dispatches ApproveClose only).",
+        move close_schema,
+    ))
+
+    let reply_schema = parse_tool_schema(
+        "messenger_reply",
+        r#"{"type":"object","properties":{"channel_id":{"type":"string","minLength":1},"thread_id":{"type":"string"},"text":{"type":"string","minLength":1},"lane_id":{"type":"string"}},"required":["channel_id","text"],"additionalProperties":false}"#,
+    )?
+    tools.push(mcp.Tool.new(
+        "messenger_reply",
+        "Post a reply to a configured Slack or Discord channel/thread after passing through the pre_post hook.",
+        move reply_schema,
+    ))
+
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools }) catch {
+        e => fail IpcError.Mcp { message: "failed to build MCP catalog: ${e.message}" }
+    }
+}
+
+/// Creates a fresh sans-I/O `mcp.Session` configured with all 9 vein control-plane tools.
+pub fn new_mcp_session() -> mcp.Session fails { IpcError } {
+    let catalog = build_mcp_catalog()?
+    let config = mcp.Session.Config.new(MCP_SERVER_NAME.clone(), MCP_SERVER_VERSION.clone())
+    mcp.Session.new(move config, move catalog) catch {
+        e => fail IpcError.Mcp { message: "failed to create MCP session: ${e.message}" }
+    }
+}
+
+priv fn require_non_empty(field: str, value: str) fails { IpcError } {
+    if value.trim().is_empty() {
+        fail IpcError.Codec { message: "field '$field' must not be empty" }
+    }
+}
+
+/// Decodes and validates an incoming MCP `tools/call` into a typed `IpcRequest`.
+pub fn decode_tool_call(call: mcp.Tool.Call) -> IpcRequest fails { IpcError } {
+    match call.name {
+        "lane_launch" => {
+            let args = call.decode<LaneLaunchArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid lane_launch arguments: ${e.format()}" }
+            }
+            require_non_empty("lane_id", args.lane_id)?
+            require_non_empty("harness", args.harness)?
+            require_non_empty("cwd", args.cwd)?
+            .LaneLaunch(args)
+        }
+        "lane_send" => {
+            let args = call.decode<LaneSendArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid lane_send arguments: ${e.format()}" }
+            }
+            require_non_empty("lane_id", args.lane_id)?
+            require_non_empty("text", args.text)?
+            .LaneSend(args)
+        }
+        "lane_status" => {
+            let args = if call.arguments_raw.trim().is_empty() {
+                LaneStatusArgs {}
+            } else {
+                call.decode<LaneStatusArgs>() catch {
+                    e => fail IpcError.Codec { message: "invalid lane_status arguments: ${e.format()}" }
+                }
+            }
+            .LaneStatus(args)
+        }
+        "lane_pause" => {
+            let args = call.decode<LanePauseArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid lane_pause arguments: ${e.format()}" }
+            }
+            require_non_empty("lane_id", args.lane_id)?
+            .LanePause(args)
+        }
+        "lane_resume" => {
+            let args = call.decode<LaneResumeArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid lane_resume arguments: ${e.format()}" }
+            }
+            require_non_empty("lane_id", args.lane_id)?
+            .LaneResume(args)
+        }
+        "lane_claim_done" => {
+            let args = call.decode<LaneClaimDoneArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid lane_claim_done arguments: ${e.format()}" }
+            }
+            require_non_empty("lane_id", args.lane_id)?
+            require_non_empty("evidence", args.evidence)?
+            .LaneClaimDone(args)
+        }
+        "lane_object_done" => {
+            let args = call.decode<LaneObjectDoneArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid lane_object_done arguments: ${e.format()}" }
+            }
+            require_non_empty("lane_id", args.lane_id)?
+            require_non_empty("reason", args.reason)?
+            .LaneObjectDone(args)
+        }
+        "lane_close" => {
+            let args = call.decode<LaneCloseArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid lane_close arguments: ${e.format()}" }
+            }
+            require_non_empty("lane_id", args.lane_id)?
+            .LaneClose(args)
+        }
+        "messenger_reply" => {
+            let args = call.decode<MessengerReplyArgs>() catch {
+                e => fail IpcError.Codec { message: "invalid messenger_reply arguments: ${e.format()}" }
+            }
+            require_non_empty("channel_id", args.channel_id)?
+            require_non_empty("text", args.text)?
+            .MessengerReply(args)
+        }
+        _ => fail IpcError.Codec { message: "unknown MCP tool: ${call.name}" },
+    }
+}
+
+/// Converts an `IpcResponse` into an `mcp.Tool.Result`, setting `isError: true` when `ok == false`.
+pub fn response_to_tool_result(resp: IpcResponse) -> mcp.Tool.Result {
+    if resp.ok {
+        let body = if resp.result_json.is_empty() { "{}" } else { resp.result_json.clone() }
+        mcp.Tool.Result {
+            content: [mcp.Content.Text { text: move body }],
+            structured: .None,
+            status: .Ok,
+        }
+    } else {
+        mcp.Tool.Result.error(resp.error_payload_json())
+    }
+}
+
+/// Dispatches an MCP `tools/call` through an in-memory handler function.
+pub fn dispatch_tool_call(call: mcp.Tool.Call, handle: IpcRequest -> IpcResponse) -> mcp.Tool.Result {
+    let req_res: Result<IpcRequest, IpcError> = try {
+        decode_tool_call(call)?
+    }
+    match req_res {
+        .Ok(req) => response_to_tool_result(handle(req)),
+        .Err(e) => response_to_tool_result(IpcResponse.err("invalid_arguments", e.describe())),
+    }
+}
+
+/// Dispatches an MCP `tools/call` to a live vein daemon over Unix domain socket IPC.
+/// Transport failures and domain refusals both map cleanly to `isError: true`.
+pub fn dispatch_tool_call_ipc(call: mcp.Tool.Call, client: IpcClient) -> mcp.Tool.Result needs { std.sys.Net, std.sys.Unix } {
+    let req_res: Result<IpcRequest, IpcError> = try {
+        decode_tool_call(call)?
+    }
+    let req = match req_res {
+        .Ok(r) => r,
+        .Err(e) => return response_to_tool_result(IpcResponse.err("invalid_arguments", e.describe())),
+    }
+    let resp_res: Result<IpcResponse, IpcError> = try {
+        client.call(req)?
+    }
+    match resp_res {
+        .Ok(resp) => response_to_tool_result(resp),
+        .Err(e) => response_to_tool_result(IpcResponse.err("ipc_transport_error", e.describe())),
+    }
+}
+
+/// Processes one `mcp.Event` against an in-memory handler and queues any tool reply on `session`.
+pub fn process_mcp_event(mut session: mcp.Session, ev: mcp.Event, handle: IpcRequest -> IpcResponse) {
+    match ev {
+        .CallTool { call } => {
+            let call_id = call.id
+            let result = dispatch_tool_call(call, handle)
+            let _ = session.reply_tool(call_id, move result)
+        }
+        _ => (),
+    }
+}
+
+/// Runs the stdio MCP server loop forwarding all 9 tools to the daemon Unix socket at `socket_path`.
+/// Writes zero logs to stdout; stdout carries MCP JSON-RPC frames exclusively via `mcp.stdio.Runner`.
+pub fn run_mcp_stdio(socket_path: str) -> mcp.stdio.StopReason needs { std.sys.Stdio, std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let session = new_mcp_session()?
+    let runner = mcp.stdio.Runner.new()
+    let client = IpcClient.new(socket_path)
+    while true {
+        let next_ev = runner.next(mut session) catch {
+            e => fail IpcError.Mcp { message: "mcp stdio next failed: ${e.message}" }
+        }
+        let .Some(ev) = next_ev else {
+            break
+        }
+        match ev {
+            .CallTool { call } => {
+                let call_id = call.id
+                let result = dispatch_tool_call_ipc(call, client)
+                let _ = session.reply_tool(call_id, move result)
+                let _ = runner.flush(mut session) catch {
+                    e => fail IpcError.Mcp { message: "mcp stdio flush failed: ${e.message}" }
+                }
+            }
+            _ => {
+                let _ = runner.flush(mut session) catch {
+                    e => fail IpcError.Mcp { message: "mcp stdio flush failed: ${e.message}" }
+                }
+            }
+        }
+    }
+    runner.stop_reason()
+}
+
+/// Runs the stdio MCP server loop backed by an in-memory `handle` callback.
+/// Writes zero logs to stdout; stdout carries MCP JSON-RPC frames exclusively via `mcp.stdio.Runner`.
+pub fn run_mcp_stdio_with_handler(handle: IpcRequest -> IpcResponse) -> mcp.stdio.StopReason needs { std.sys.Stdio } fails { IpcError } {
+    let session = new_mcp_session()?
+    let runner = mcp.stdio.Runner.new()
+    while true {
+        let next_ev = runner.next(mut session) catch {
+            e => fail IpcError.Mcp { message: "mcp stdio next failed: ${e.message}" }
+        }
+        let .Some(ev) = next_ev else {
+            break
+        }
+        process_mcp_event(mut session, ev, handle)
+        let _ = runner.flush(mut session) catch {
+            e => fail IpcError.Mcp { message: "mcp stdio flush failed: ${e.message}" }
+        }
+    }
+    runner.stop_reason()
+}

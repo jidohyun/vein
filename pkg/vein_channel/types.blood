@@ -1,0 +1,298 @@
+/// Common channel types, wire error mapping, approval action IDs, JSON helpers,
+/// and bounded reconnect event deduplication for `vein_channel`.
+namespace vein_channel
+
+pub const APPROVE_ACTION_PREFIX: str = "vein_approve:"
+pub const DENY_ACTION_PREFIX: str = "vein_deny:"
+pub const DEFAULT_DEDUPE_CAPACITY: u64 = 4_096u64
+pub const DEFAULT_WS_POLL_MS: u64 = 150u64
+pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 1_000u64
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 30_000u64
+
+/// Supported messenger platforms.
+@derive(std.Eq, std.Hash, std.Show, std.Json, Copy)
+pub enum Platform {
+    Slack,
+    Discord,
+}
+
+/// Normalized inbound event produced by Slack Socket Mode or Discord Gateway.
+@derive(std.Eq, std.Show, std.Json)
+pub enum InboundEvent {
+    Message {
+        event_id: str,
+        platform: Platform,
+        channel_id: str,
+        thread_id: str,
+        message_id: str,
+        user_id: str,
+        text: str,
+        is_mention: bool,
+        is_dm: bool,
+    },
+    ApprovalAction {
+        event_id: str,
+        platform: Platform,
+        channel_id: str,
+        thread_id: str,
+        user_id: str,
+        request_id: str,
+        approved: bool,
+        interaction_id: str = "",
+        interaction_token: str = "",
+    },
+}
+
+/// Returns the deduplication event ID for any inbound event.
+pub fn InboundEvent.event_id(ev: InboundEvent) -> str {
+    match ev {
+        .Message { event_id, .. } => event_id.clone(),
+        .ApprovalAction { event_id, .. } => event_id.clone(),
+    }
+}
+
+/// Returns the platform for any inbound event.
+pub fn InboundEvent.platform(ev: InboundEvent) -> Platform {
+    match ev {
+        .Message { platform, .. } => platform,
+        .ApprovalAction { platform, .. } => platform,
+    }
+}
+
+/// Outbound reply sent back to a Slack channel/thread or Discord channel/thread.
+@derive(std.Eq, std.Show, std.Json)
+pub struct OutboundReply {
+    pub channel_id: str,
+    pub thread_id: str,
+    pub text: str,
+}
+
+/// Interactive permission approval prompt rendered as Slack Block Kit or Discord ActionRow.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ApprovalCard {
+    pub channel_id: str,
+    pub thread_id: str,
+    pub request_id: str,
+    pub lane_id: str,
+    pub tool_summary: str,
+    pub detail: str,
+}
+
+/// Structured error surface for REST, WebSocket, and wire codec operations.
+@derive(std.Eq, std.Show)
+pub enum ChannelError {
+    InvalidConfig { detail: str },
+    InvalidHeader { detail: str },
+    Http { status: Option<u16>, retryable: bool, detail: str },
+    ApiRefused { platform: Platform, code: str, detail: str },
+    Parse { detail: str },
+    WebSocket { detail: str },
+}
+
+/// Outcome of one WebSocket session before the outer loop decides whether to reconnect.
+@derive(std.Eq, std.Show)
+pub enum SessionExit {
+    Stopped,
+    ReconnectRequested,
+    Closed,
+    HeartbeatZombie,
+    TransportError { detail: str },
+}
+
+/// Parsed result of an approval button `action_id` or `custom_id`.
+@derive(std.Eq, std.Show)
+pub struct ParsedApprovalAction {
+    pub request_id: str,
+    pub approved: bool,
+}
+
+/// Encodes an interactive approval button ID (`vein_approve:<id>` or `vein_deny:<id>`).
+pub fn encode_approval_action_id(request_id: str, approved: bool) -> str {
+    if approved {
+        "${APPROVE_ACTION_PREFIX}${request_id}"
+    } else {
+        "${DENY_ACTION_PREFIX}${request_id}"
+    }
+}
+
+/// Parses `vein_approve:<request_id>` or `vein_deny:<request_id>` into its request ID and decision.
+pub fn parse_approval_action_id(action_id: str) -> Option<ParsedApprovalAction> {
+    if action_id.starts_with(APPROVE_ACTION_PREFIX) {
+        let req_view: view str = action_id[APPROVE_ACTION_PREFIX.len()..action_id.len()]
+        if req_view.is_empty() {
+            return .None
+        }
+        return .Some(ParsedApprovalAction {
+            request_id: req_view.to_owned(),
+            approved: true,
+        })
+    }
+    if action_id.starts_with(DENY_ACTION_PREFIX) {
+        let req_view: view str = action_id[DENY_ACTION_PREFIX.len()..action_id.len()]
+        if req_view.is_empty() {
+            return .None
+        }
+        return .Some(ParsedApprovalAction {
+            request_id: req_view.to_owned(),
+            approved: false,
+        })
+    }
+    .None
+}
+
+/// Bounded FIFO ring + hash set deduplicating `event_id` values across WebSocket reconnects.
+pub struct EventDeduper {
+    priv capacity: u64,
+    priv order: std.VecDeque<str>,
+    priv seen: Set<str>,
+}
+
+/// Creates a bounded deduplicator with at least 1 slot.
+pub fn EventDeduper.new(capacity: u64) -> EventDeduper {
+    let cap: u64 = if capacity == 0u64 { 1u64 } else { capacity }
+    EventDeduper {
+        capacity: cap,
+        order: std.VecDeque.with_capacity<str>(cap),
+        seen: Set.new<str>(),
+    }
+}
+
+/// Creates a bounded deduplicator with `DEFAULT_DEDUPE_CAPACITY` (4096) slots.
+pub fn EventDeduper.default() -> EventDeduper {
+    EventDeduper.new(DEFAULT_DEDUPE_CAPACITY)
+}
+
+/// Returns `true` and records `event_id` if it has not been seen; returns `false` on duplicate.
+/// Evicts the oldest recorded ID when at capacity. Empty IDs are treated as fresh and not stored.
+pub fn EventDeduper.check_and_record(mut d: EventDeduper, event_id: str) -> bool {
+    if event_id.is_empty() {
+        return true
+    }
+    if d.seen.contains(event_id) {
+        return false
+    }
+    while d.order.len() >= d.capacity {
+        if d.order.pop_front() is .Some(oldest) {
+            let _ = d.seen.remove(oldest)
+        } else {
+            break
+        }
+    }
+    let _ = d.seen.insert(event_id.clone())
+    d.order.push_back(event_id.clone())
+    true
+}
+
+/// Returns whether `event_id` is currently tracked in the bounded window.
+pub fn EventDeduper.contains(d: EventDeduper, event_id: str) -> bool {
+    d.seen.contains(event_id)
+}
+
+/// Number of unique IDs currently tracked.
+pub fn EventDeduper.len(d: EventDeduper) -> u64 {
+    d.seen.len()
+}
+
+/// Maximum number of unique IDs retained before FIFO eviction.
+pub fn EventDeduper.capacity(d: EventDeduper) -> u64 {
+    d.capacity
+}
+
+/// Clears all recorded IDs.
+pub fn EventDeduper.clear(mut d: EventDeduper) {
+    while d.order.pop_front() is .Some(item) {
+        let _ = d.seen.remove(item)
+    }
+}
+
+// --- Shared internal helpers for slack.blood and discord.blood ---
+
+priv fn compute_backoff_ms(attempt: u64, initial_ms: u64, max_ms: u64) -> u64 {
+    let base: u64 = if initial_ms == 0u64 { 250u64 } else { initial_ms }
+    let cap: u64 = if max_ms < base { base } else { max_ms }
+    let shift: u64 = if attempt > 20u64 { 20u64 } else { attempt }
+    let mult: u64 = 1u64 << shift
+    if base > cap / mult {
+        cap
+    } else {
+        let candidate: u64 = base * mult
+        if candidate > cap { cap } else { candidate }
+    }
+}
+
+priv fn default_http_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 10_000u64,
+        total_ms: 15_000u64,
+        idle_ms: 10_000u64,
+    }
+}
+
+priv fn map_invalid_header(err: http.InvalidHeader) -> ChannelError {
+    let detail: str = match err {
+        http.InvalidHeader.EmptyName => "header name is empty",
+        http.InvalidHeader.BadNameByte { .. } => "header name contains invalid byte",
+        http.InvalidHeader.BadValueByte { .. } => "header value contains invalid byte",
+        http.InvalidHeader.EmptyBearerToken => "bearer token is empty",
+    }
+    ChannelError.InvalidHeader { detail }
+}
+
+priv fn map_client_error(err: http.ClientError) -> ChannelError {
+    ChannelError.Http {
+        status: http.ClientError.status(err),
+        retryable: http.ClientError.is_retryable(err),
+        detail: http.ClientError.describe(err),
+    }
+}
+
+priv fn map_json_error(err: std.json.Bad) -> ChannelError {
+    ChannelError.Parse { detail: err.format() }
+}
+
+priv fn map_ws_error(err: http.WsConnError) -> ChannelError {
+    let detail: str = match err {
+        http.WsConnError.Protocol(ws_err) => std.text.show<http.WsError>(ws_err),
+        http.WsConnError.Transport(fetch_err) => std.text.show<http.FetchError>(fetch_err),
+    }
+    ChannelError.WebSocket { detail }
+}
+
+priv fn is_ws_timeout(err: http.WsConnError) -> bool {
+    match err {
+        http.WsConnError.Transport(http.FetchError.Timeout {}) => true,
+        http.WsConnError.Transport(_) | http.WsConnError.Protocol(_) => false,
+    }
+}
+
+priv fn parse_json_value(raw: str) -> std.json.Value fails { ChannelError } {
+    try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        err => fail map_json_error(err),
+    }
+}
+
+priv fn json_field_str(obj: std.json.Value, key: str) -> str {
+    if obj.get_view(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn json_field_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn json_field_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}

@@ -1,0 +1,342 @@
+namespace vein_core
+
+priv fn assert_transition_fails(mut state: EngineState, action: Action) {
+    let before = state.clone()
+    let res: Result<(), TransitionError> = try {
+        apply(mut state, action)?
+        ()
+    }
+    assert res.is_err()
+    assert state == before
+}
+
+test "all 24 Vein.tla actions succeed and satisfy all 6 invariants" {
+    let state = EngineState.init(2u64, ["l1", "l2"])
+    check_invariants(state)?
+    assert state.seq == 1u64
+    assert state.daemon_state == DaemonState.Running
+
+    // Lead session actions
+    apply(mut state, Action.LeadEnqueue)?
+    check_invariants(state)?
+    assert state.lead_queue == 1u64
+    apply(mut state, Action.LeadStartTurn)?
+    check_invariants(state)?
+    assert state.lead_active_turn == 1u64
+    assert state.lead_queue == 0u64
+
+    // Launch both lanes
+    apply(mut state, Action.LaunchLane("l1"))?
+    apply(mut state, Action.LaunchLane("l2"))?
+    apply(mut state, Action.LeadFinishTurn)?
+    check_invariants(state)?
+    assert state.lead_active_turn == 0u64
+
+    // Lane turn + permission deny + retry + approve + exec + finish
+    apply(mut state, Action.EnqueueLaneMsg("l1"))?
+    apply(mut state, Action.StartLaneTurn("l1"))?
+    apply(mut state, Action.RequestPermission("l1"))?
+    apply(mut state, Action.DenyPermission("l1"))?
+    apply(mut state, Action.RequestPermission("l1"))?
+    apply(mut state, Action.ApprovePermission("l1"))?
+    apply(mut state, Action.ExecApprovedTool("l1"))?
+    check_invariants(state)?
+    apply(mut state, Action.FinishApprovedTool("l1"))?
+    apply(mut state, Action.FinishLaneTurn("l1"))?
+    check_invariants(state)?
+
+    // Pause preserves queued messages and aborts active turn
+    apply(mut state, Action.EnqueueLaneMsg("l1"))?
+    apply(mut state, Action.EnqueueLaneMsg("l1"))?
+    apply(mut state, Action.StartLaneTurn("l1"))?
+    apply(mut state, Action.PauseLane("l1"))?
+    check_invariants(state)?
+    let l1_paused = state.lanes.get("l1")?
+    assert l1_paused.state == LaneState.Paused
+    assert l1_paused.active_turn == 0u64
+    assert l1_paused.queue == 1u64
+    apply(mut state, Action.ResumeLane("l1"))?
+    apply(mut state, Action.StartLaneTurn("l1"))?
+    apply(mut state, Action.FinishLaneTurn("l1"))?
+
+    // Human takeover + hand back
+    apply(mut state, Action.EnqueueLaneMsg("l1"))?
+    apply(mut state, Action.HumanTakeover("l1"))?
+    check_invariants(state)?
+    let l1_human = state.lanes.get("l1")?
+    assert l1_human.state == LaneState.HumanTakeover
+    assert l1_human.queue == 1u64
+    apply(mut state, Action.HandBackToDaemon("l1"))?
+    apply(mut state, Action.StartLaneTurn("l1"))?
+    apply(mut state, Action.FinishLaneTurn("l1"))?
+
+    // Done-claim -> VerifyDoneFail -> ClaimDone -> VerifyDonePass -> ObjectDone
+    apply(mut state, Action.ClaimDone("l1"))?
+    apply(mut state, Action.VerifyDoneFail("l1"))?
+    assert state.lanes.get("l1")?.state == LaneState.Active
+    apply(mut state, Action.ClaimDone("l1"))?
+    apply(mut state, Action.VerifyDonePass("l1"))?
+    apply(mut state, Action.ObjectDone("l1"))?
+    assert state.lanes.get("l1")?.state == LaneState.Active
+    assert !state.lanes.get("l1")?.verified
+
+    // Verified ApproveClose on l1
+    apply(mut state, Action.ClaimDone("l1"))?
+    apply(mut state, Action.VerifyDonePass("l1"))?
+    apply(mut state, Action.ApproveClose("l1"))?
+    check_invariants(state)?
+    let l1_closed = state.lanes.get("l1")?
+    assert l1_closed.state == LaneState.Closed
+    assert l1_closed.close_auth == CloseAuth.Approved
+    assert l1_closed.verified
+
+    // Crash mid-turn with queued message on l2 + recover
+    apply(mut state, Action.LeadEnqueue)?
+    apply(mut state, Action.LeadStartTurn)?
+    apply(mut state, Action.LeadEnqueue)?
+    apply(mut state, Action.EnqueueLaneMsg("l2"))?
+    apply(mut state, Action.EnqueueLaneMsg("l2"))?
+    apply(mut state, Action.StartLaneTurn("l2"))?
+    apply(mut state, Action.RequestPermission("l2"))?
+    apply(mut state, Action.ApprovePermission("l2"))?
+    apply(mut state, Action.ExecApprovedTool("l2"))?
+    apply(mut state, Action.DaemonCrash)?
+    check_invariants(state)?
+    assert state.daemon_state == DaemonState.Crashed
+    assert state.lead_active_turn == 0u64
+    assert state.lead_queue == 1u64
+    let l2_crashed = state.lanes.get("l2")?
+    assert l2_crashed.active_turn == 0u64
+    assert l2_crashed.queue == 1u64
+    assert l2_crashed.perm == PermState.None
+    assert !l2_crashed.exec
+
+    // Recover and drain l2 to ObjectionTimeoutClose
+    apply(mut state, Action.DaemonRecover)?
+    apply(mut state, Action.LeadStartTurn)?
+    apply(mut state, Action.LeadFinishTurn)?
+    apply(mut state, Action.StartLaneTurn("l2"))?
+    apply(mut state, Action.FinishLaneTurn("l2"))?
+    apply(mut state, Action.ClaimDone("l2"))?
+    apply(mut state, Action.VerifyDonePass("l2"))?
+    apply(mut state, Action.ObjectionTimeoutClose("l2"))?
+    check_invariants(state)?
+    let l2_closed = state.lanes.get("l2")?
+    assert l2_closed.state == LaneState.Closed
+    assert l2_closed.close_auth == CloseAuth.Timeout
+}
+
+test "invalid transitions are rejected without mutating state" {
+    let state = EngineState.init(2u64, ["l1"])
+
+    // Lead guards
+    assert_transition_fails(mut state, Action.LeadStartTurn)
+    assert_transition_fails(mut state, Action.LeadFinishTurn)
+    assert_transition_fails(mut state, Action.DaemonRecover)
+    apply(mut state, Action.LeadEnqueue)?
+    apply(mut state, Action.LeadEnqueue)?
+    assert_transition_fails(mut state, Action.LeadEnqueue)
+
+    // Unlaunched lane cannot enqueue or start
+    assert_transition_fails(mut state, Action.EnqueueLaneMsg("l1"))
+    assert_transition_fails(mut state, Action.StartLaneTurn("l1"))
+    assert_transition_fails(mut state, Action.LaunchLane(""))
+
+    // Launch lane and double-launch fails
+    apply(mut state, Action.LaunchLane("l1"))?
+    assert_transition_fails(mut state, Action.LaunchLane("l1"))
+
+    // Cannot start turn with empty queue
+    assert_transition_fails(mut state, Action.StartLaneTurn("l1"))
+
+    // Enqueue 1 message -> cannot ClaimDone while laneQueue > 0
+    apply(mut state, Action.EnqueueLaneMsg("l1"))?
+    assert_transition_fails(mut state, Action.ClaimDone("l1"))
+
+    // Start turn -> cannot start second concurrent turn
+    apply(mut state, Action.EnqueueLaneMsg("l1"))?
+    apply(mut state, Action.StartLaneTurn("l1"))?
+    assert_transition_fails(mut state, Action.StartLaneTurn("l1"))
+
+    // Permission guards: cannot ExecApprovedTool before Approved
+    assert_transition_fails(mut state, Action.ExecApprovedTool("l1"))
+    assert_transition_fails(mut state, Action.ApprovePermission("l1"))
+    apply(mut state, Action.RequestPermission("l1"))?
+    assert_transition_fails(mut state, Action.ExecApprovedTool("l1"))
+    assert_transition_fails(mut state, Action.FinishLaneTurn("l1"))
+    apply(mut state, Action.ApprovePermission("l1"))?
+    apply(mut state, Action.ExecApprovedTool("l1"))?
+
+    // Cannot FinishLaneTurn while laneExec == true
+    assert_transition_fails(mut state, Action.FinishLaneTurn("l1"))
+    apply(mut state, Action.FinishApprovedTool("l1"))?
+    apply(mut state, Action.FinishLaneTurn("l1"))?
+
+    // Pause blocks StartLaneTurn and ClaimDone
+    apply(mut state, Action.PauseLane("l1"))?
+    assert_transition_fails(mut state, Action.StartLaneTurn("l1"))
+    assert_transition_fails(mut state, Action.ClaimDone("l1"))
+    assert_transition_fails(mut state, Action.HandBackToDaemon("l1"))
+
+    // HumanTakeover blocks StartLaneTurn and ResumeLane
+    apply(mut state, Action.HumanTakeover("l1"))?
+    assert_transition_fails(mut state, Action.StartLaneTurn("l1"))
+    assert_transition_fails(mut state, Action.ResumeLane("l1"))
+    apply(mut state, Action.HandBackToDaemon("l1"))?
+
+    // Drain remaining queued message
+    apply(mut state, Action.StartLaneTurn("l1"))?
+    apply(mut state, Action.FinishLaneTurn("l1"))?
+
+    // DoneClaimed guards: cannot close without verify_done
+    apply(mut state, Action.ClaimDone("l1"))?
+    assert_transition_fails(mut state, Action.ApproveClose("l1"))
+    assert_transition_fails(mut state, Action.ObjectionTimeoutClose("l1"))
+
+    // VerifyDonePass, then enqueue a message -> close MUST be rejected while laneQueue > 0
+    apply(mut state, Action.VerifyDonePass("l1"))?
+    apply(mut state, Action.EnqueueLaneMsg("l1"))?
+    assert_transition_fails(mut state, Action.ApproveClose("l1"))
+    assert_transition_fails(mut state, Action.ObjectionTimeoutClose("l1"))
+
+    // ObjectDone returns to Active so queued message can be processed
+    apply(mut state, Action.ObjectDone("l1"))?
+    apply(mut state, Action.StartLaneTurn("l1"))?
+    apply(mut state, Action.FinishLaneTurn("l1"))?
+
+    // Crash blocks all non-recover actions
+    apply(mut state, Action.DaemonCrash)?
+    assert_transition_fails(mut state, Action.LeadEnqueue)
+    assert_transition_fails(mut state, Action.ClaimDone("l1"))
+    assert_transition_fails(mut state, Action.DaemonCrash)
+    apply(mut state, Action.DaemonRecover)?
+
+    // Close and verify post-close rejections
+    apply(mut state, Action.ClaimDone("l1"))?
+    apply(mut state, Action.VerifyDonePass("l1"))?
+    apply(mut state, Action.ApproveClose("l1"))?
+    assert_transition_fails(mut state, Action.EnqueueLaneMsg("l1"))
+    assert_transition_fails(mut state, Action.PauseLane("l1"))
+    assert_transition_fails(mut state, Action.HumanTakeover("l1"))
+}
+
+test "check_invariants detects violations across all 6 invariants" {
+    // 1. TypeOK violation
+    let s1 = EngineState.init(2u64, ["l1"])
+    s1.lead_queue = 3u64
+    let r1: Result<(), InvariantViolation> = try { check_invariants(s1)?; () }
+    assert r1 is .Err(InvariantViolation { invariant: "TypeOK", .. })
+
+    // 2. SingleActiveTurn violation (DoneClaimed with active_turn=1)
+    let s2 = EngineState.init(2u64, ["l1"])
+    let rec2 = LaneRecord { state: LaneState.DoneClaimed, active_turn: 1u64 }
+    s2.lanes.insert("l1", move rec2)
+    let r2: Result<(), InvariantViolation> = try { check_invariants(s2)?; () }
+    assert r2 is .Err(InvariantViolation { invariant: "SingleActiveTurn", .. })
+
+    // 3. NoSendWhenPausedOrTakenOver violation
+    let s3 = EngineState.init(2u64, ["l1"])
+    let rec3 = LaneRecord { state: LaneState.Paused, active_turn: 1u64 }
+    s3.lanes.insert("l1", move rec3)
+    let r3: Result<(), InvariantViolation> = try { check_invariants(s3)?; () }
+    assert r3 is .Err(InvariantViolation { invariant: "NoSendWhenPausedOrTakenOver", .. })
+
+    // 4. VerifiedCloseOnly violation (Closed without verified)
+    let s4 = EngineState.init(2u64, ["l1"])
+    let rec4 = LaneRecord { state: LaneState.Closed, verified: false, close_auth: CloseAuth.Approved }
+    s4.lanes.insert("l1", move rec4)
+    let r4: Result<(), InvariantViolation> = try { check_invariants(s4)?; () }
+    assert r4 is .Err(InvariantViolation { invariant: "VerifiedCloseOnly", .. })
+
+    // 5. PermissionBeforeExec violation (exec without Approved perm)
+    let s5 = EngineState.init(2u64, ["l1"])
+    let rec5 = LaneRecord { state: LaneState.Active, active_turn: 1u64, perm: PermState.Pending, exec: true }
+    s5.lanes.insert("l1", move rec5)
+    let r5: Result<(), InvariantViolation> = try { check_invariants(s5)?; () }
+    assert r5 is .Err(InvariantViolation { invariant: "PermissionBeforeExec", .. })
+
+    // 6. CrashRecoverable violation (Crashed with perm != None)
+    let s6 = EngineState.init(2u64, ["l1"])
+    s6.daemon_state = DaemonState.Crashed
+    let rec6 = LaneRecord { state: LaneState.Active, active_turn: 0u64, perm: PermState.Pending }
+    s6.lanes.insert("l1", move rec6)
+    let r6: Result<(), InvariantViolation> = try { check_invariants(s6)?; () }
+    assert r6.is_err()
+}
+
+test "encode_trace_line emits deterministic sorted NDJSON without null" {
+    let state = EngineState.init(2u64, ["z-lane", "a-lane"])
+    apply(mut state, Action.LaunchLane("z-lane"))?
+    let line = encode_trace_line(state, "LaunchLane", .Some("z-lane"), 12345u64)
+    assert !line.contains("null")
+    assert !line.contains("\n")
+    assert line.contains("\"seq\":2")
+    assert line.contains("\"ts\":12345")
+    assert line.contains("\"action\":\"LaunchLane\"")
+    assert line.contains("\"lane\":\"z-lane\"")
+    assert line.contains("\"laneState\":{\"a-lane\":\"Unlaunched\",\"z-lane\":\"Active\"}")
+}
+
+test "VeinConfig validation accepts valid config and rejects invalid configs" {
+    let valid = VeinConfig {
+        socket_path: "/tmp/vein-test.sock",
+        data_dir: "/tmp/vein-data",
+        max_queue: 8u64,
+        idle_timeout_secs: 180u64,
+        objection_window_secs: 300u64,
+        lead: LeadConfig {
+            harness: "agy-lead",
+            cwd: "/tmp",
+            permission_profile: "lead-ro",
+        },
+        harnesses: [
+            HarnessConfig { name: "agy-lead", kind: "acp", preset: "agy" },
+            HarnessConfig { name: "claude-worker", kind: "cli_ndjson", preset: "claude" },
+        ],
+        channels: [
+            ChannelConfig { name: "team-slack", platform: "slack", bot_token_env: "SLACK_BOT_TOKEN", app_token_env: "SLACK_APP_TOKEN" },
+            ChannelConfig { name: "team-discord", platform: "discord", bot_token_env: "DISCORD_BOT_TOKEN" },
+        ],
+        permissions: [
+            PermissionPolicy { profile: "lead-ro", role: "lead", default_decision: "deny", allow_tools: ["read_file"] },
+            PermissionPolicy { profile: "worker-std", role: "worker", default_decision: "ask" },
+        ],
+        hooks: HooksConfig {
+            verify_done: .Some(HookSpec { command: "/bin/sh", args: ["-c", "exit 0"], timeout_ms: 5000u64 }),
+            pre_post: .None,
+            on_permission: .None,
+        },
+    }
+    validate_config(valid)?
+    assert valid.find_harness("claude-worker").is_some()
+    assert valid.find_permission_policy("lead-ro").is_some()
+
+    // Invalid max_queue = 0
+    let bad_q = VeinConfig { max_queue: 0u64 }
+    let rq: Result<(), ConfigError> = try { validate_config(bad_q)?; () }
+    assert rq is .Err(ConfigError { field: "max_queue", .. })
+
+    // Invalid lead harness missing from declared harnesses
+    let bad_lead = VeinConfig {
+        lead: LeadConfig { harness: "missing" },
+        harnesses: [HarnessConfig { name: "agy", kind: "acp", preset: "agy" }],
+    }
+    let rl: Result<(), ConfigError> = try { validate_config(bad_lead)?; () }
+    assert rl is .Err(ConfigError { field: "lead.harness", .. })
+
+    // Invalid platform
+    let bad_ch = VeinConfig {
+        channels: [ChannelConfig { name: "c1", platform: "irc" }],
+    }
+    let rc: Result<(), ConfigError> = try { validate_config(bad_ch)?; () }
+    assert rc is .Err(ConfigError { field: "channels.platform", .. })
+
+    // Invalid hook command
+    let bad_hook = VeinConfig {
+        hooks: HooksConfig {
+            verify_done: .Some(HookSpec { command: "", timeout_ms: 1000u64 }),
+        },
+    }
+    let rh: Result<(), ConfigError> = try { validate_config(bad_hook)?; () }
+    assert rh is .Err(ConfigError { field: "hooks.verify_done", .. })
+}

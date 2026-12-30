@@ -1,0 +1,359 @@
+namespace vein_hooks
+
+/// Default TLS/CA environment variables stripped from hook child processes.
+pub const DEFAULT_STRIP_ENV_1: str = "SSL_CERT_FILE";
+pub const DEFAULT_STRIP_ENV_2: str = "SSL_CERT_DIR";
+pub const DEFAULT_STRIP_ENV_3: str = "NODE_EXTRA_CA_CERTS";
+
+priv fn should_strip_key(key: str, extra_strip: [str]) -> bool {
+    if key == DEFAULT_STRIP_ENV_1 || key == DEFAULT_STRIP_ENV_2 || key == DEFAULT_STRIP_ENV_3 {
+        return true
+    }
+    for i in 0u64..extra_strip.len() {
+        if key == extra_strip[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_override_key(key: str, overrides: [(str, str)]) -> bool {
+    for i in 0u64..overrides.len() {
+        let (k, _) = overrides[i]
+        if key == k {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a scrubbed `KEY=VALUE` environment vector with CA override vars removed.
+pub fn build_scrubbed_env(extra_strip: [str], extra_vars: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity<str>(vars.len() + extra_vars.len())
+    for i in 0u64..vars.len() {
+        let (k, v) = vars[i]
+        if !should_strip_key(k, extra_strip) && !has_override_key(k, extra_vars) {
+            out.push("${k}=${v}")
+        }
+    }
+    for i in 0u64..extra_vars.len() {
+        let (k, v) = extra_vars[i]
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+priv fn exit_to_i32(status: std.sys.Exit) -> i32 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64().to_i32(),
+        std.sys.Exit.Signal { number } => 0i32 - number.to_i64().to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+}
+
+priv fn io_error_detail(err: std.sys.IoError) -> str {
+    let kind_s: str = match err.kind {
+        std.sys.IoKind.NotFound => "not found",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.TimedOut => "timed out",
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.Invalid => "invalid argument",
+        _ => "io error",
+    }
+    if err.path.is_empty() {
+        kind_s
+    } else {
+        "${kind_s}: ${err.path}"
+    }
+}
+
+/// Executes a hook command with scrubbed env, explicit `cwd`, JSON `stdin`, and timeout.
+/// Linear `IoChild` ownership is handled on a single `match` without mixing `errdefer` and move.
+pub fn run_hook_command(
+    cmd: [str],
+    cwd: str,
+    stdin_json: str,
+    timeout_ms: u64,
+    hook_name: str,
+) -> HookExecResult needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { HookError } {
+    if cmd.len() == 0u64 || cmd[0u64].is_empty() {
+        fail HookError.EmptyCommand
+    }
+
+    let started_ns: u64 = std.sys.Clock.now()
+    let proc_cmd: std.sys.Command = std.sys.command(cmd[0u64])
+    for i in 1u64..cmd.len() {
+        std.sys.arg(mut proc_cmd, cmd[i])
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut proc_cmd, cwd)
+    }
+    if timeout_ms > 0u64 {
+        std.sys.timeout(mut proc_cmd, timeout_ms * 1_000_000u64)
+    }
+
+    let env_list: Vec<str> = build_scrubbed_env([], [("VEIN_HOOK", hook_name.clone())])
+    proc_cmd.env = .Some(move env_list)
+
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(proc_cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        err => fail HookError.SpawnFailed { message: io_error_detail(err) },
+    }
+
+    // Feed JSON stdin, close stdin, and wait within timeout while keeping linear IoChild clean.
+    let io_res: Result<bool, std.sys.IoError> = try {
+        if !stdin_json.is_empty() {
+            child.write_all(stdin_json)?
+        }
+        child.close_stdin()
+        if timeout_ms > 0u64 {
+            let now_ns: u64 = std.sys.Clock.now()
+            let budget_ns: u64 = timeout_ms * 1_000_000u64
+            let elapsed_ns: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
+            let rem_ns: u64 = if budget_ns > elapsed_ns { budget_ns - elapsed_ns } else { 1_000_000u64 }
+            let waited: Option<std.sys.Exit> = child.wait_within(rem_ns)?
+            waited.is_some()
+        } else {
+            true
+        }
+    }
+
+    match io_res {
+        .Ok(finished) => {
+            if !finished {
+                std.sys.IoChild.abort(move child)
+                let ended_ns: u64 = std.sys.Clock.now()
+                let elapsed_ms: u64 = if ended_ns > started_ns { (ended_ns - started_ns) / 1_000_000u64 } else { 0u64 }
+                return HookExecResult {
+                    exit_code: -1i32,
+                    stdout: "",
+                    stderr: "hook timed out",
+                    timed_out: true,
+                    elapsed_ms,
+                }
+            }
+            let out: std.sys.Output = try {
+                std.sys.IoChild.close(move child)?
+            } catch {
+                err => {
+                    if err.kind is std.sys.IoKind.TimedOut {
+                        fail HookError.TimedOut { timeout_ms }
+                    }
+                    fail HookError.IoFailed { message: io_error_detail(err) }
+                },
+            }
+            let ended_ns: u64 = std.sys.Clock.now()
+            let elapsed_ms: u64 = if ended_ns > started_ns { (ended_ns - started_ns) / 1_000_000u64 } else { 0u64 }
+            HookExecResult {
+                exit_code: exit_to_i32(out.status),
+                stdout: out.stdout,
+                stderr: out.stderr,
+                timed_out: out.timed_out,
+                elapsed_ms,
+            }
+        },
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            if err.kind is std.sys.IoKind.TimedOut {
+                let ended_ns: u64 = std.sys.Clock.now()
+                let elapsed_ms: u64 = if ended_ns > started_ns { (ended_ns - started_ns) / 1_000_000u64 } else { 0u64 }
+                return HookExecResult {
+                    exit_code: -1i32,
+                    stdout: "",
+                    stderr: "hook timed out",
+                    timed_out: true,
+                    elapsed_ms,
+                }
+            }
+            fail HookError.IoFailed { message: io_error_detail(err) }
+        },
+    }
+}
+
+priv fn format_hook_error(err: HookError) -> str {
+    match err {
+        HookError.EmptyCommand => "hook command is empty",
+        HookError.SpawnFailed { message } => "hook spawn failed: ${message}",
+        HookError.IoFailed { message } => "hook io failed: ${message}",
+        HookError.TimedOut { timeout_ms } => "hook timed out after ${timeout_ms} ms",
+    }
+}
+
+/// Runs the `verify_done` hook.
+/// Exit 0 yields `Passed`; any non-zero exit, timeout, or spawn failure yields `Failed` to block close.
+pub fn run_verify_done(
+    cmd: [str],
+    cwd: str,
+    req: VerifyDoneRequest,
+    timeout_ms: u64,
+) -> VerifyDoneOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let payload: str = std.json.encode<VerifyDoneRequest>(req)
+    let exec_res: Result<HookExecResult, HookError> = try {
+        run_hook_command(cmd, cwd, payload, timeout_ms, "verify_done")?
+    }
+    match exec_res {
+        .Err(err) => VerifyDoneOutcome.Failed {
+            reason: format_hook_error(err),
+            exit_code: -1i32,
+            stderr: "",
+        },
+        .Ok(res) => {
+            if res.timed_out {
+                return VerifyDoneOutcome.Failed {
+                    reason: "verify_done hook timed out after ${timeout_ms} ms",
+                    exit_code: res.exit_code,
+                    stderr: res.stderr,
+                }
+            }
+            if res.exit_code == 0i32 {
+                VerifyDoneOutcome.Passed { stdout: res.stdout }
+            } else {
+                let err_trim: str = res.stderr.trim()
+                let out_trim: str = res.stdout.trim()
+                let reason: str = if !err_trim.is_empty() {
+                    err_trim
+                } else if !out_trim.is_empty() {
+                    out_trim
+                } else {
+                    "verify_done hook exited with code ${res.exit_code}"
+                }
+                VerifyDoneOutcome.Failed {
+                    reason,
+                    exit_code: res.exit_code,
+                    stderr: res.stderr,
+                }
+            }
+        },
+    }
+}
+
+/// Runs the `on_permission` hook.
+/// Strictly fail-closed: only exit 0 with JSON `{"decision":"allow"|"deny"|"ask"}` is accepted.
+/// Any non-zero exit, timeout, spawn error, malformed JSON, or unknown decision returns `Deny`.
+pub fn run_on_permission(
+    cmd: [str],
+    cwd: str,
+    req: PermissionHookRequest,
+    timeout_ms: u64,
+) -> PermissionHookOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let payload: str = std.json.encode<PermissionHookRequest>(req)
+    let exec_res: Result<HookExecResult, HookError> = try {
+        run_hook_command(cmd, cwd, payload, timeout_ms, "on_permission")?
+    }
+    match exec_res {
+        .Err(err) => PermissionHookOutcome.Deny {
+            reason: "fail-closed: ${format_hook_error(err)}",
+        },
+        .Ok(res) => {
+            if res.timed_out {
+                return PermissionHookOutcome.Deny {
+                    reason: "fail-closed: on_permission hook timed out after ${timeout_ms} ms",
+                }
+            }
+            if res.exit_code != 0i32 {
+                let detail: str = res.stderr.trim()
+                let msg: str = if !detail.is_empty() {
+                    "fail-closed: hook exited ${res.exit_code}: ${detail}"
+                } else {
+                    "fail-closed: hook exited ${res.exit_code}"
+                }
+                return PermissionHookOutcome.Deny { reason: msg }
+            }
+            let trimmed: str = res.stdout.trim()
+            let decoded: Result<PermissionHookResponse, std.json.Bad> = try {
+                std.json.decode<PermissionHookResponse>(trimmed)?
+            }
+            match decoded {
+                .Err(_) => PermissionHookOutcome.Deny {
+                    reason: "fail-closed: invalid JSON decision from on_permission hook",
+                },
+                .Ok(parsed) => {
+                    if parsed.decision == "allow" {
+                        PermissionHookOutcome.Allow { reason: parsed.reason }
+                    } else if parsed.decision == "deny" {
+                        let r: str = if parsed.reason.is_empty() {
+                            "denied by on_permission hook"
+                        } else {
+                            parsed.reason
+                        }
+                        PermissionHookOutcome.Deny { reason: r }
+                    } else if parsed.decision == "ask" {
+                        PermissionHookOutcome.Ask { reason: parsed.reason }
+                    } else {
+                        PermissionHookOutcome.Deny {
+                            reason: "fail-closed: unknown decision '${parsed.decision}'",
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Runs the `pre_post` hook before outbound messenger replies.
+/// Exit 0 returns `Allow` (transformed via JSON `{"text": ...}` or non-empty stdout, or original).
+/// Any non-zero exit, timeout, or spawn failure returns `Reject` without crashing the daemon.
+pub fn run_pre_post(
+    cmd: [str],
+    cwd: str,
+    req: PrePostRequest,
+    timeout_ms: u64,
+) -> PrePostOutcome needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let original_text: str = req.text.clone()
+    let payload: str = std.json.encode<PrePostRequest>(req)
+    let exec_res: Result<HookExecResult, HookError> = try {
+        run_hook_command(cmd, cwd, payload, timeout_ms, "pre_post")?
+    }
+    match exec_res {
+        .Err(err) => PrePostOutcome.Reject {
+            reason: format_hook_error(err),
+        },
+        .Ok(res) => {
+            if res.timed_out {
+                return PrePostOutcome.Reject {
+                    reason: "pre_post hook timed out after ${timeout_ms} ms",
+                }
+            }
+            if res.exit_code != 0i32 {
+                let err_trim: str = res.stderr.trim()
+                let reason: str = if !err_trim.is_empty() {
+                    err_trim
+                } else {
+                    "pre_post hook rejected message with exit code ${res.exit_code}"
+                }
+                return PrePostOutcome.Reject { reason }
+            }
+            let trimmed: str = res.stdout.trim()
+            if trimmed.is_empty() {
+                return PrePostOutcome.Allow {
+                    text: original_text,
+                    transformed: false,
+                }
+            }
+            if trimmed.starts_with("{") {
+                let decoded: Result<PrePostResponse, std.json.Bad> = try {
+                    std.json.decode<PrePostResponse>(trimmed)?
+                }
+                match decoded {
+                    .Ok(parsed) => {
+                        let changed: bool = parsed.text != original_text
+                        return PrePostOutcome.Allow {
+                            text: parsed.text,
+                            transformed: changed,
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            let changed: bool = res.stdout != original_text
+            PrePostOutcome.Allow {
+                text: res.stdout,
+                transformed: changed,
+            }
+        },
+    }
+}

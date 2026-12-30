@@ -1,0 +1,9 @@
+Package {
+    name: "vein_harness"
+    version: "0.1.0"
+    caps: [.Process, .Fs, .Env, .Clock]
+    test_caps: [.Process, .Fs, .Env, .Clock]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

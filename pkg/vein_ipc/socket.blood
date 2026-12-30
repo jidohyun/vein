@@ -1,0 +1,377 @@
+namespace vein_ipc
+
+/// Owner-only permissions enforced on the daemon Unix domain socket.
+pub const SOCKET_MODE: u32 = 0o600u32
+
+/// Default listen backlog for the daemon Unix domain socket.
+pub const SOCKET_BACKLOG: i32 = 16i32
+
+/// Returns the current process's effective UID.
+pub fn current_uid() -> u32 fails { IpcError } {
+    match std.os.current_euid() {
+        .Some(uid) => uid,
+        .None => fail IpcError.Io { kind: .Invalid, message: "current effective UID unavailable on this target" },
+    }
+}
+
+/// Checks that a connecting Unix peer UID matches the authorized daemon UID.
+pub fn verify_peer_uid(peer_uid: u32, expected_uid: u32) fails { IpcError } {
+    if peer_uid != expected_uid {
+        fail IpcError.UnauthorizedPeer { peer_uid, expected_uid }
+    }
+}
+
+priv fn validate_socket_path(path: str) fails { IpcError } {
+    if path.is_empty() {
+        fail IpcError.InvalidPath { message: "socket path must not be empty" }
+    }
+    if std.os.UNIX_PATH_MAX > 0u64 && path.len() > std.os.UNIX_PATH_MAX {
+        fail IpcError.InvalidPath { message: "socket path exceeds UNIX_PATH_MAX (${std.os.UNIX_PATH_MAX} bytes)" }
+    }
+}
+
+priv fn remove_stale_socket(path: str) needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let exists = std.sys.Fs.exists(path) catch {
+        e => fail IpcError.Io { kind: e.kind, message: "stat failed for $path" }
+    }
+    if !exists {
+        return ()
+    }
+    let st = std.sys.Fs.stat(path) catch {
+        e => fail IpcError.Io { kind: e.kind, message: "failed to inspect existing path $path" }
+    }
+    if st.kind != std.sys.FileKind.Other {
+        fail IpcError.InvalidPath { message: "refusing to remove non-socket path $path" }
+    }
+    // Probe whether a live daemon already owns this socket before unlinking.
+    let probe_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Unix.connect(path)?
+    }
+    match probe_res {
+        .Ok(probe_fd) => {
+            std.sys.Net.close_quiet(move probe_fd)
+            fail IpcError.Io { kind: .Exists, message: "socket already active at $path" }
+        }
+        .Err(_) => {
+            std.sys.Fs.remove(path) catch {
+                e => fail IpcError.Io { kind: e.kind, message: "failed to remove stale socket $path" }
+            }
+        }
+    }
+}
+
+priv fn read_ndjson_line(fd: std.os.Fd, max_bytes: u64) -> str needs { std.sys.Net } fails { IpcError } {
+    let line = std.bytes.Bytes.with_capacity(256u64)
+    let chunk = std.bytes.Bytes.with_capacity(1024u64)
+    while true {
+        chunk.clear()
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 1024u64) catch {
+            e => fail IpcError.Io { kind: e.kind, message: "socket read failed" }
+        }
+        if n == 0u64 {
+            break
+        }
+        let view_bytes = chunk.view_of()
+        let found_nl = for i in 0u64..n {
+            let b = view_bytes[i]
+            if b == 10u8 {
+                break true
+            }
+            if line.len() >= max_bytes {
+                fail IpcError.FrameTooLarge { max_bytes }
+            }
+            line.push_byte(b)
+        } else {
+            false
+        }
+        if found_nl {
+            break
+        }
+    }
+    if line.len() > 0u64 && line.view_of()[line.len() - 1u64] == 13u8 {
+        let trimmed = std.bytes.Bytes.with_capacity(line.len() - 1u64)
+        trimmed.push_bytes(line.view_of()[0u64..(line.len() - 1u64)])
+        trimmed.to_str() catch {
+            _ => fail IpcError.Codec { message: "invalid UTF-8 in IPC line" }
+        }
+    } else {
+        line.to_str() catch {
+            _ => fail IpcError.Codec { message: "invalid UTF-8 in IPC line" }
+        }
+    }
+}
+
+priv fn write_ndjson_line(fd: std.os.Fd, payload: str) needs { std.sys.Net } fails { IpcError } {
+    std.sys.Net.send(fd, payload) catch {
+        e => fail IpcError.Io { kind: e.kind, message: "socket write failed" }
+    }
+}
+
+priv fn send_best_effort_error(fd: std.os.Fd, code: str, message: str) -> bool needs { std.sys.Net } {
+    let err_resp = IpcResponse.err(code.clone(), message.clone())
+    let payload = encode_response_line(err_resp)
+    try {
+        write_ndjson_line(fd, payload)?
+        true
+    } catch {
+        IpcError.Io { .. } => false,
+        IpcError.Codec { .. } | IpcError.UnauthorizedPeer { .. } | IpcError.FrameTooLarge { .. } | IpcError.EmptyRequest | IpcError.EmptyResponse | IpcError.InvalidPath { .. } | IpcError.Mcp { .. } => false,
+    }
+}
+
+/// An accepted, UID-verified IPC connection holding one decoded request.
+/// Must be consumed via `IpcConnection.reply` or `IpcConnection.close_quiet`.
+pub linear struct IpcConnection {
+    priv fd: std.os.Fd,
+    pub peer_uid: u32,
+    pub peer_gid: u32,
+    pub peer_pid: Option<i32>,
+    pub request: IpcRequest,
+}
+
+/// Sends one NDJSON `IpcResponse` line and closes the client socket cleanly.
+pub fn IpcConnection.reply(move conn: IpcConnection, resp: IpcResponse) needs { std.sys.Net } fails { IpcError } {
+    let IpcConnection { fd, .. } = move conn
+    let encoded = encode_response_line(resp)
+    let send_res: Result<(), IpcError> = try {
+        write_ndjson_line(fd, encoded)?
+        ()
+    }
+    std.sys.Net.close_quiet(move fd)
+    match send_res {
+        .Ok(()) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Closes an accepted IPC connection without sending a response.
+pub fn IpcConnection.close_quiet(move conn: IpcConnection) needs { std.sys.Net } {
+    let IpcConnection { fd, .. } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Unix domain socket NDJSON IPC server with `0o600` permissions and kernel UID check.
+pub linear struct IpcServer {
+    priv path: str,
+    priv listener: std.os.Fd,
+    priv expected_uid: u32,
+    priv max_frame_bytes: u64,
+}
+
+/// Binds a Unix domain socket at `path` with mode `0o600`, authorizing only `current_uid()`.
+/// Safely unlinks a stale socket file if no live process is listening on it.
+pub fn IpcServer.bind(path: str) -> IpcServer needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let uid = current_uid()?
+    IpcServer.bind_for_uid(path, uid)?
+}
+
+/// Binds a Unix domain socket at `path` with mode `0o600`, authorizing only `expected_uid`.
+pub fn IpcServer.bind_for_uid(path: str, expected_uid: u32) -> IpcServer needs { std.sys.Fs, std.sys.Net, std.sys.Unix } fails { IpcError } {
+    validate_socket_path(path)?
+    remove_stale_socket(path)?
+    let listener = std.sys.Unix.listen_with_mode(path, SOCKET_BACKLOG, SOCKET_MODE) catch {
+        e => fail IpcError.Io { kind: e.kind, message: "failed to listen on $path" }
+    }
+    IpcServer {
+        path: path.clone(),
+        listener: move listener,
+        expected_uid,
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+    }
+}
+
+/// Returns the filesystem path of the bound socket.
+pub fn IpcServer.path(server: IpcServer) -> str {
+    server.path.clone()
+}
+
+/// Returns the UID authorized to invoke RPCs on this server.
+pub fn IpcServer.expected_uid(server: IpcServer) -> u32 {
+    server.expected_uid
+}
+
+/// Accepts one client connection, checks `peer.uid() == expected_uid`, and decodes one `IpcRequest`.
+/// Unauthorized peers are closed immediately without reading any payload.
+pub fn IpcServer.accept_request(server: IpcServer) -> IpcConnection needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let conn = std.sys.Unix.accept(server.listener) catch {
+        e => fail IpcError.Io { kind: e.kind, message: "accept failed on ${server.path}" }
+    }
+    let peer_res: Result<std.os.UnixPeer, std.sys.IoError> = try {
+        std.sys.Unix.peer(conn)?
+    }
+    let peer = match peer_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail IpcError.Io { kind: e.kind, message: "failed to read unix peer credentials" }
+        }
+    }
+    let peer_uid = peer.uid()
+    if peer_uid != server.expected_uid {
+        std.sys.Net.close_quiet(move conn)
+        fail IpcError.UnauthorizedPeer { peer_uid, expected_uid: server.expected_uid }
+    }
+    let line_res: Result<str, IpcError> = try {
+        read_ndjson_line(conn, server.max_frame_bytes)?
+    }
+    let line = match line_res {
+        .Ok(l) => l,
+        .Err(e) => {
+            let _ = send_best_effort_error(conn, "invalid_frame", e.describe())
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        }
+    }
+    let req_res: Result<IpcRequest, IpcError> = try {
+        decode_request_line(line)?
+    }
+    match req_res {
+        .Ok(request) => IpcConnection {
+            fd: move conn,
+            peer_uid,
+            peer_gid: peer.gid(),
+            peer_pid: peer.pid(),
+            request,
+        },
+        .Err(e) => {
+            let _ = send_best_effort_error(conn, "invalid_request", e.describe())
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        }
+    }
+}
+
+/// Accepts one connection, invokes `handle(req)`, writes the `IpcResponse`, and closes the peer.
+pub fn IpcServer.accept_one(server: IpcServer, handle: IpcRequest -> IpcResponse) -> IpcRequest needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let conn = server.accept_request()?
+    let req = conn.request.clone()
+    let resp = handle(conn.request)
+    IpcConnection.reply(move conn, resp)?
+    req
+}
+
+/// Closes the listening socket and removes the socket path if it still exists.
+pub fn IpcServer.close(move server: IpcServer) needs { std.sys.Fs, std.sys.Net } {
+    let IpcServer { path, listener, .. } = move server
+    std.sys.Net.close_quiet(move listener)
+    let removed = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = removed
+}
+
+/// Unix domain socket NDJSON IPC client.
+pub struct IpcClient {
+    pub socket_path: str,
+    pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES,
+}
+
+/// Constructs an `IpcClient` targeting `socket_path`.
+pub fn IpcClient.new(socket_path: str) -> IpcClient {
+    IpcClient {
+        socket_path: socket_path.clone(),
+        max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+    }
+}
+
+/// An in-flight client IPC exchange on a connected Unix domain socket.
+/// Must be consumed via `IpcClientExchange.finish` or `IpcClientExchange.abort`.
+pub linear struct IpcClientExchange {
+    priv conn: std.os.Fd,
+    priv max_frame_bytes: u64,
+}
+
+/// Reads the NDJSON `IpcResponse` line from an in-flight exchange and closes the socket.
+pub fn IpcClientExchange.finish(move ex: IpcClientExchange) -> IpcResponse needs { std.sys.Net } fails { IpcError } {
+    let IpcClientExchange { conn, max_frame_bytes } = move ex
+    defer std.sys.Net.close_quiet(move conn)
+    let line = read_ndjson_line(conn, max_frame_bytes)?
+    decode_response_line(line)?
+}
+
+/// Aborts an in-flight client IPC exchange and closes the socket cleanly.
+pub fn IpcClientExchange.abort(move ex: IpcClientExchange) needs { std.sys.Net } {
+    let IpcClientExchange { conn, .. } = move ex
+    std.sys.Net.close_quiet(move conn)
+}
+
+/// Connects to the daemon Unix socket and writes one NDJSON `IpcRequest` line.
+pub fn IpcClient.begin(client: IpcClient, req: IpcRequest) -> IpcClientExchange needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    validate_socket_path(client.socket_path)?
+    let conn = std.sys.Unix.connect(client.socket_path) catch {
+        e => fail IpcError.Io { kind: e.kind, message: "failed to connect to ${client.socket_path}" }
+    }
+    let send_res: Result<(), IpcError> = try {
+        write_ndjson_line(conn, encode_request_line(req))?
+        ()
+    }
+    match send_res {
+        .Ok(()) => IpcClientExchange {
+            conn: move conn,
+            max_frame_bytes: client.max_frame_bytes,
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        }
+    }
+}
+
+/// Sends one `IpcRequest` NDJSON line over Unix domain socket and returns the decoded `IpcResponse`.
+pub fn IpcClient.call(client: IpcClient, req: IpcRequest) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let ex = client.begin(req)?
+    IpcClientExchange.finish(move ex)?
+}
+
+/// Queries daemon health over IPC.
+pub fn IpcClient.daemon_health(client: IpcClient) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.DaemonHealth(DaemonHealthArgs {}))?
+}
+
+/// Launches a worker lane over IPC.
+pub fn IpcClient.lane_launch(client: IpcClient, args: LaneLaunchArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LaneLaunch(args.clone()))?
+}
+
+/// Enqueues a message for a worker lane over IPC.
+pub fn IpcClient.lane_send(client: IpcClient, args: LaneSendArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LaneSend(args.clone()))?
+}
+
+/// Queries one lane or all lanes over IPC.
+pub fn IpcClient.lane_status(client: IpcClient, args: LaneStatusArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LaneStatus(args.clone()))?
+}
+
+/// Pauses a worker lane over IPC.
+pub fn IpcClient.lane_pause(client: IpcClient, args: LanePauseArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LanePause(args.clone()))?
+}
+
+/// Resumes a worker lane over IPC.
+pub fn IpcClient.lane_resume(client: IpcClient, args: LaneResumeArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LaneResume(args.clone()))?
+}
+
+/// Claims done on a worker lane over IPC.
+pub fn IpcClient.lane_claim_done(client: IpcClient, args: LaneClaimDoneArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LaneClaimDone(args.clone()))?
+}
+
+/// Objects to a lane's done claim over IPC.
+pub fn IpcClient.lane_object_done(client: IpcClient, args: LaneObjectDoneArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LaneObjectDone(args.clone()))?
+}
+
+/// Approves close of a verified done-claimed lane over IPC (`ApproveClose` only).
+pub fn IpcClient.lane_close(client: IpcClient, args: LaneCloseArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.LaneClose(args.clone()))?
+}
+
+/// Sends a messenger reply via the daemon over IPC.
+pub fn IpcClient.messenger_reply(client: IpcClient, args: MessengerReplyArgs) -> IpcResponse needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    client.call(.MessengerReply(args.clone()))?
+}

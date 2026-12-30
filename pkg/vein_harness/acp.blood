@@ -1,0 +1,1177 @@
+namespace vein_harness
+
+/// Capabilities advertised by an ACP agent during `initialize`.
+@derive(std.Eq, std.Show)
+pub struct AcpCapabilities {
+    pub load_session: bool = false,
+    pub resume_session: bool = false,
+    pub agent_name: str = "",
+    pub agent_version: str = "",
+}
+
+/// One advertised ACP session config option (`id`, `category`, `currentValue`).
+@derive(std.Eq, std.Show)
+pub struct AcpConfigOption {
+    pub id: str,
+    pub category: str,
+    pub current_value: str,
+}
+
+@derive(std.Json)
+priv struct AcpClientInfo {
+    name: str,
+    version: str,
+}
+
+@derive(Copy, std.Json)
+priv struct AcpEmptyObj {}
+
+@derive(std.Json)
+priv struct AcpInitParams {
+    protocolVersion: u64,
+    clientCapabilities: AcpEmptyObj,
+    clientInfo: AcpClientInfo,
+}
+
+@derive(std.Json)
+priv struct AcpSessionNewParams {
+    cwd: str,
+    mcpServers: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct AcpSessionRestoreParams {
+    sessionId: str,
+    cwd: str,
+    mcpServers: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct AcpSetConfigParams {
+    sessionId: str,
+    configId: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct AcpPromptBlock {
+    r#type: str,
+    text: str,
+}
+
+@derive(std.Json)
+priv struct AcpPromptParams {
+    sessionId: str,
+    prompt: Vec<AcpPromptBlock>,
+}
+
+@derive(std.Json)
+priv struct AcpCancelParams {
+    sessionId: str,
+}
+
+@derive(std.Json)
+priv struct AcpSelectedOutcome {
+    outcome: str,
+    optionId: str,
+}
+
+@derive(std.Json)
+priv struct AcpSelectedReply {
+    outcome: AcpSelectedOutcome,
+}
+
+@derive(std.Json)
+priv struct AcpCancelledOutcome {
+    outcome: str,
+}
+
+@derive(std.Json)
+priv struct AcpCancelledReply {
+    outcome: AcpCancelledOutcome,
+}
+
+/// Stateful ACP v1 stdio client supporting suspend/resume and bidirectional permission callbacks.
+/// Linear because it may own a live `std.sys.IoChild`; callers must consume it via `AcpClient.close`.
+pub linear struct AcpClient {
+    priv profile: HarnessProfile,
+    priv cwd: str,
+    priv child: Option<std.sys.IoChild>,
+    priv pending_stdout: std.bytes.Bytes,
+    priv next_id: i64,
+    priv session_id: Option<str>,
+    priv capabilities: AcpCapabilities,
+    priv config_options: Vec<AcpConfigOption>,
+    priv last_active_ns: u64,
+}
+
+/// Creates a new suspended `AcpClient` that will start a fresh session on first `resume` or `prompt`.
+pub fn AcpClient.new(profile: HarnessProfile, cwd: str) -> AcpClient {
+    AcpClient {
+        profile: profile.clone(),
+        cwd: cwd.clone(),
+        child: .None,
+        pending_stdout: std.bytes.Bytes.new(),
+        next_id: 1i64,
+        session_id: .None,
+        capabilities: AcpCapabilities {},
+        config_options: [],
+        last_active_ns: 0u64,
+    }
+}
+
+/// Creates a suspended `AcpClient` bound to an existing `session_id` for cold `session/resume` or `session/load`.
+pub fn AcpClient.with_session_id(profile: HarnessProfile, cwd: str, session_id: str) -> AcpClient {
+    AcpClient {
+        profile: profile.clone(),
+        cwd: cwd.clone(),
+        child: .None,
+        pending_stdout: std.bytes.Bytes.new(),
+        next_id: 1i64,
+        session_id: .Some(session_id.clone()),
+        capabilities: AcpCapabilities {},
+        config_options: [],
+        last_active_ns: 0u64,
+    }
+}
+
+/// Returns the current persisted ACP `sessionId`, if initialized.
+pub fn AcpClient.session_id(c: AcpClient) -> Option<str> {
+    c.session_id.clone()
+}
+
+/// Returns the agent capabilities parsed from the last `initialize` handshake.
+pub fn AcpClient.capabilities(c: AcpClient) -> AcpCapabilities {
+    c.capabilities.clone()
+}
+
+/// Returns true while a live ACP child process is attached.
+pub fn AcpClient.is_running(c: AcpClient) -> bool {
+    c.child.is_some()
+}
+
+/// Returns the most recently observed ACP `configOptions`.
+pub fn AcpClient.config_options(c: AcpClient) -> Vec<AcpConfigOption> {
+    c.config_options.clone()
+}
+
+/// Returns true when the client is running and idle longer than `profile.idle_timeout_ms`.
+pub fn AcpClient.should_suspend(c: AcpClient, now_ns: u64) -> bool {
+    if !c.child.is_some() || c.profile.idle_timeout_ms == 0u64 || c.last_active_ns == 0u64 {
+        return false
+    }
+    let timeout_ns: u64 = c.profile.idle_timeout_ms * 1_000_000u64
+    now_ns >= c.last_active_ns && (now_ns - c.last_active_ns) >= timeout_ns
+}
+
+/// Suspends the ACP child cleanly (zero idle tax) while retaining `session_id` for future cold resume.
+pub fn AcpClient.suspend(mut c: AcpClient) needs { std.sys.Process } {
+    let old: Option<std.sys.IoChild> = std.mem.replace<Option<std.sys.IoChild>>(mut c.child, .None)
+    c.pending_stdout.clear()
+    match old {
+        .None => {},
+        .Some(child) => {
+            close_child_gracefully(move child)
+        },
+    }
+}
+
+/// Consumes `AcpClient` and terminates any running child process cleanly.
+pub fn AcpClient.close(move c: AcpClient) needs { std.sys.Process } {
+    let AcpClient {
+        profile: _,
+        cwd: _,
+        child,
+        pending_stdout: _,
+        next_id: _,
+        session_id: _,
+        capabilities: _,
+        config_options: _,
+        last_active_ns: _,
+    } = move c
+    match child {
+        .None => {},
+        .Some(ch) => close_child_gracefully(move ch),
+    }
+}
+
+priv fn close_child_gracefully(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        child.close_stdin()
+        child.wait_within(2_000_000_000u64)?
+    }
+    match wait_res {
+        .Ok(.Some(_)) => {
+            let exit_res: Result<std.sys.Exit, std.sys.IoError> = try {
+                std.sys.IoChild.close_exit(move child)?
+            }
+            match exit_res {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        },
+        _ => {
+            std.sys.IoChild.abort(move child)
+        },
+    }
+}
+
+/// Sends a best-effort `session/cancel` notification to an active ACP child.
+/// Returns true if the notification was written to the running child stdin.
+pub fn AcpClient.cancel(mut c: AcpClient) -> bool needs { std.sys.Process } {
+    let sid: str = match c.session_id {
+        .Some(s) => s.clone(),
+        .None => return false,
+    }
+    let old: Option<std.sys.IoChild> = std.mem.replace<Option<std.sys.IoChild>>(mut c.child, .None)
+    let sent: bool = false
+    match old {
+        .None => {},
+        .Some(child) => {
+            let note_res: Result<str, jsonrpc.Error> = try {
+                let n: jsonrpc.Notification = jsonrpc.Notification.with_params<AcpCancelParams>(
+                    "session/cancel",
+                    AcpCancelParams { sessionId: sid },
+                )?
+                jsonrpc.encode_notification(n)?
+            }
+            match note_res {
+                .Ok(wire) => {
+                    let write_res: Result<(), std.sys.IoError> = try {
+                        child.write_all("${wire}\n")?
+                    }
+                    match write_res {
+                        .Ok(()) => sent = true,
+                        .Err(_) => {},
+                    }
+                },
+                .Err(_) => {},
+            }
+            let prev: Option<std.sys.IoChild> = std.mem.replace<Option<std.sys.IoChild>>(mut c.child, .Some(move child))
+            match prev {
+                .None => {},
+                .Some(old_ch) => std.sys.IoChild.abort(move old_ch),
+            }
+        },
+    }
+    sent
+}
+
+priv fn alloc_id(mut c: AcpClient) -> jsonrpc.Id {
+    let id: i64 = c.next_id
+    c.next_id = c.next_id + 1i64
+    jsonrpc.Id.int(id)
+}
+
+priv fn parse_capabilities(result_raw: str) -> AcpCapabilities {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        std.json.Doc.parse(result_raw)?
+    }
+    let doc: std.json.Doc = match doc_res {
+        .Ok(d) => d,
+        .Err(_) => return AcpCapabilities {},
+    }
+    let root: std.json.DocNode = doc.root()
+    let load_session: bool = false
+    let resume_session: bool = false
+    let agent_name: str = ""
+    let agent_version: str = ""
+
+    match root.get("agentCapabilities") {
+        .Some(caps) => {
+            match caps.get("loadSession") {
+                .Some(n) => {
+                    if n.as_bool() ?? false {
+                        load_session = true
+                    }
+                },
+                .None => {},
+            }
+            match caps.get("load_session") {
+                .Some(n) => {
+                    if n.as_bool() ?? false {
+                        load_session = true
+                    }
+                },
+                .None => {},
+            }
+            match caps.get("sessionCapabilities") {
+                .Some(sc) => {
+                    match sc.get("resume") {
+                        .Some(r) => {
+                            if r.is_object() || (r.as_bool() ?? false) {
+                                resume_session = true
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            match caps.get("session_capabilities") {
+                .Some(sc) => {
+                    match sc.get("resume") {
+                        .Some(r) => {
+                            if r.is_object() || (r.as_bool() ?? false) {
+                                resume_session = true
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    match root.get("agentInfo") {
+        .Some(info) => {
+            match info.get("name") {
+                .Some(n) => agent_name = n.as_str() ?? "",
+                .None => {},
+            }
+            match info.get("version") {
+                .Some(v) => agent_version = v.as_str() ?? "",
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    AcpCapabilities {
+        load_session,
+        resume_session,
+        agent_name,
+        agent_version,
+    }
+}
+
+priv fn parse_config_options_from_node(node: std.json.DocNode) -> Vec<AcpConfigOption> {
+    let out: Vec<AcpConfigOption> = []
+    let arr: std.json.DocNode = match node.get("configOptions") {
+        .Some(a) => a,
+        .None => return out,
+    }
+    if !arr.is_array() {
+        return out
+    }
+    let it: std.json.DocElems = arr.elems()
+    loop {
+        match it.next(arr) {
+            .None => break,
+            .Some(el) => {
+                let id: str = match el.get("id") {
+                    .Some(n) => n.as_str() ?? "",
+                    .None => "",
+                }
+                let category: str = match el.get("category") {
+                    .Some(n) => n.as_str() ?? "",
+                    .None => "",
+                }
+                let current_value: str = match el.get("currentValue") {
+                    .Some(n) => n.as_str() ?? "",
+                    .None => "",
+                }
+                if !id.is_empty() {
+                    out.push(AcpConfigOption { id, category, current_value })
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Finds the advertised ACP `configId` matching `category` (never hardcodes `thought_level` vs `reasoning_effort`).
+pub fn find_config_id_by_category(options: [AcpConfigOption], category: str) -> Option<str> {
+    for i in 0u64..options.len() {
+        if options[i].category == category {
+            return .Some(options[i].id.clone())
+        }
+    }
+    for i in 0u64..options.len() {
+        if options[i].id == category {
+            return .Some(options[i].id.clone())
+        }
+    }
+    .None
+}
+
+priv fn send_jsonrpc_request<P: std.Json>(
+    mut child: std.sys.IoChild,
+    id: jsonrpc.Id,
+    method: str,
+    params: P,
+) fails { HarnessError } {
+    let wire: str = try {
+        let req: jsonrpc.Request = jsonrpc.Request.with_params<P>(id.clone(), method.clone(), params)?
+        jsonrpc.encode_request(req)?
+    } catch {
+        err => fail HarnessError.ProtocolError { message: "encode ${method} failed: ${err.message}" },
+    }
+    try {
+        child.write_all("${wire}\n")?
+    } catch {
+        err => fail HarnessError.IoFailed { message: io_err_msg(err) },
+    }
+}
+
+priv fn send_permission_reply(
+    mut child: std.sys.IoChild,
+    req_id: jsonrpc.Id,
+    choice: PermissionChoice,
+) fails { HarnessError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    match choice {
+        PermissionChoice.AllowOnce { option_id } => {
+            jsonrpc.encode_result_into<AcpSelectedReply>(
+                req_id,
+                AcpSelectedReply {
+                    outcome: AcpSelectedOutcome {
+                        outcome: "selected",
+                        optionId: option_id.clone(),
+                    },
+                },
+                mut buf,
+            )
+        },
+        PermissionChoice.RejectOnce { option_id } => {
+            jsonrpc.encode_result_into<AcpSelectedReply>(
+                req_id,
+                AcpSelectedReply {
+                    outcome: AcpSelectedOutcome {
+                        outcome: "selected",
+                        optionId: option_id.clone(),
+                    },
+                },
+                mut buf,
+            )
+        },
+        PermissionChoice.Cancelled => {
+            jsonrpc.encode_result_into<AcpCancelledReply>(
+                req_id,
+                AcpCancelledReply {
+                    outcome: AcpCancelledOutcome {
+                        outcome: "cancelled",
+                    },
+                },
+                mut buf,
+            )
+        },
+    }
+    buf.push_byte(10u8)
+    try {
+        child.write_all(buf.view_of())?
+    } catch {
+        err => fail HarnessError.IoFailed { message: io_err_msg(err) },
+    }
+}
+
+priv fn send_method_not_found(
+    mut child: std.sys.IoChild,
+    req_id: jsonrpc.Id,
+    method: str,
+) fails { HarnessError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    jsonrpc.encode_error_into(
+        req_id,
+        jsonrpc.RpcError {
+            code: jsonrpc.ERR_METHOD_NOT_FOUND,
+            message: "Method not supported by vein client: ${method}",
+            data: .None,
+        },
+        mut buf,
+    )
+    buf.push_byte(10u8)
+    try {
+        child.write_all(buf.view_of())?
+    } catch {
+        err => fail HarnessError.IoFailed { message: io_err_msg(err) },
+    }
+}
+
+priv fn wait_simple_response(
+    mut child: std.sys.IoChild,
+    mut pending: std.bytes.Bytes,
+    expected_id: jsonrpc.Id,
+    timeout_ms: u64,
+    suppress_updates: bool,
+) -> str needs { std.sys.Clock } fails { HarnessError } {
+    let opts: jsonrpc.Options = jsonrpc.Options.default()
+    loop {
+        let line_opt: Option<str> = read_child_line(mut child, mut pending, timeout_ms)?
+        let line: str = match line_opt {
+            .Some(l) => l,
+            .None => fail HarnessError.ProtocolError {
+                message: "ACP child closed stdout before responding",
+            },
+        }
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() || !trimmed.starts_with("{") {
+            continue
+        }
+        let msg_res: Result<jsonrpc.Message, jsonrpc.Error> = try {
+            jsonrpc.parse_message_bytes_with(trimmed, opts)?
+        }
+        let msg: jsonrpc.Message = match msg_res {
+            .Ok(m) => m,
+            .Err(_) => continue,
+        }
+        match msg {
+            jsonrpc.Message.Response { response } => {
+                if response.id == expected_id {
+                    match response.outcome {
+                        jsonrpc.Outcome.Result { raw } => return raw,
+                        jsonrpc.Outcome.Error { error } => fail HarnessError.RpcError {
+                            code: error.code,
+                            message: error.message,
+                        },
+                    }
+                }
+            },
+            jsonrpc.Message.Notification { .. } => {
+                // During initialize / session/new / session/resume / session/load,
+                // ignore historical or startup notifications (suppress_updates drops replay chunks).
+                let _ = suppress_updates
+            },
+            jsonrpc.Message.Request { request } => {
+                send_method_not_found(mut child, request.id, request.method)?
+            },
+        }
+    }
+}
+
+priv fn apply_single_config_override(
+    mut child: std.sys.IoChild,
+    mut pending: std.bytes.Bytes,
+    mut next_id: i64,
+    mut config_options: Vec<AcpConfigOption>,
+    session_id: str,
+    category: str,
+    desired_opt: Option<str>,
+    timeout_ms: u64,
+) needs { std.sys.Clock } fails { HarnessError } {
+    let desired: str = match desired_opt {
+        .Some(v) => {
+            if v.is_empty() {
+                return
+            }
+            v.clone()
+        },
+        .None => return,
+    }
+    let config_id: str = match find_config_id_by_category(config_options, category) {
+        .Some(id) => id,
+        .None => return,
+    }
+    let req_id: jsonrpc.Id = jsonrpc.Id.int(next_id)
+    next_id = next_id + 1i64
+    send_jsonrpc_request<AcpSetConfigParams>(
+        mut child,
+        req_id.clone(),
+        "session/set_config_option",
+        AcpSetConfigParams {
+            sessionId: session_id.clone(),
+            configId: config_id,
+            value: desired,
+        },
+    )?
+    let raw: str = wait_simple_response(mut child, mut pending, req_id, timeout_ms, true)?
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        std.json.Doc.parse(raw)?
+    }
+    match doc_res {
+        .Ok(doc) => {
+            let updated: Vec<AcpConfigOption> = parse_config_options_from_node(doc.root())
+            if !updated.is_empty() {
+                config_options = move updated
+            }
+        },
+        .Err(_) => {},
+    }
+}
+
+/// Spawns the ACP child if suspended, runs `initialize`, creates or restores the session
+/// (`session/new`, cold `session/resume`, or `session/load` fallback with replay suppression),
+/// and ALWAYS re-applies configured `model`, `thought_level`, and `mode` options by category.
+pub fn AcpClient.resume(mut c: AcpClient, timeout_ms: u64) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { HarnessError } {
+    if c.child.is_some() {
+        return
+    }
+    if c.profile.command.is_empty() {
+        fail HarnessError.InvalidConfig { message: "ACP harness command is empty" }
+    }
+
+    let proc_cmd: std.sys.Command = std.sys.command(c.profile.command)
+    for i in 0u64..c.profile.args.len() {
+        std.sys.arg(mut proc_cmd, c.profile.args[i])
+    }
+    if !c.cwd.is_empty() {
+        std.sys.in_dir(mut proc_cmd, c.cwd)
+    }
+    let env_list: Vec<str> = build_child_env(c.profile.env_strip)
+    proc_cmd.env = .Some(move env_list)
+
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(proc_cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        err => fail HarnessError.SpawnFailed { message: io_err_msg(err) },
+    }
+
+    let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+    let next_id: i64 = c.next_id
+    let existing_sid: Option<str> = c.session_id.clone()
+    let cwd_copy: str = c.cwd.clone()
+    let desired_model: Option<str> = c.profile.model.clone()
+    let desired_thought: Option<str> = c.profile.thought_level.clone()
+    let desired_mode: Option<str> = c.profile.mode.clone()
+
+    let setup_res: Result<(AcpCapabilities, str, Vec<AcpConfigOption>), HarnessError> = try {
+        // 1. initialize
+        let init_id: jsonrpc.Id = jsonrpc.Id.int(next_id)
+        next_id = next_id + 1i64
+        send_jsonrpc_request<AcpInitParams>(
+            mut child,
+            init_id.clone(),
+            "initialize",
+            AcpInitParams {
+                protocolVersion: 1u64,
+                clientCapabilities: AcpEmptyObj {},
+                clientInfo: AcpClientInfo { name: "vein", version: "0.1.0" },
+            },
+        )?
+        let init_raw: str = wait_simple_response(mut child, mut pending, init_id, timeout_ms, true)?
+        let caps: AcpCapabilities = parse_capabilities(init_raw)
+
+        // 2. session/new OR cold session/resume OR session/load fallback (with replay suppression)
+        let active_sid: str = ""
+        let sess_raw: str = ""
+        match existing_sid {
+            .None => {
+                let new_id: jsonrpc.Id = jsonrpc.Id.int(next_id)
+                next_id = next_id + 1i64
+                send_jsonrpc_request<AcpSessionNewParams>(
+                    mut child,
+                    new_id.clone(),
+                    "session/new",
+                    AcpSessionNewParams { cwd: cwd_copy.clone(), mcpServers: [] },
+                )?
+                sess_raw = wait_simple_response(mut child, mut pending, new_id, timeout_ms, true)?
+                let doc: std.json.Doc = try {
+                    std.json.Doc.parse(sess_raw)?
+                } catch {
+                    _ => fail HarnessError.ProtocolError { message: "invalid JSON in session/new result" },
+                }
+                match doc.root().get("sessionId") {
+                    .Some(n) => {
+                        active_sid = n.as_str() ?? ""
+                    },
+                    .None => {},
+                }
+                if active_sid.is_empty() {
+                    fail HarnessError.ProtocolError { message: "session/new result missing sessionId" }
+                }
+            },
+            .Some(sid) => {
+                active_sid = sid.clone()
+                if caps.resume_session {
+                    let res_id: jsonrpc.Id = jsonrpc.Id.int(next_id)
+                    next_id = next_id + 1i64
+                    send_jsonrpc_request<AcpSessionRestoreParams>(
+                        mut child,
+                        res_id.clone(),
+                        "session/resume",
+                        AcpSessionRestoreParams {
+                            sessionId: sid,
+                            cwd: cwd_copy.clone(),
+                            mcpServers: [],
+                        },
+                    )?
+                    sess_raw = wait_simple_response(mut child, mut pending, res_id, timeout_ms, true)?
+                } else if caps.load_session {
+                    let load_id: jsonrpc.Id = jsonrpc.Id.int(next_id)
+                    next_id = next_id + 1i64
+                    send_jsonrpc_request<AcpSessionRestoreParams>(
+                        mut child,
+                        load_id.clone(),
+                        "session/load",
+                        AcpSessionRestoreParams {
+                            sessionId: sid,
+                            cwd: cwd_copy.clone(),
+                            mcpServers: [],
+                        },
+                    )?
+                    // suppress_updates=true discards historical replay chunks emitted during session/load.
+                    sess_raw = wait_simple_response(mut child, mut pending, load_id, timeout_ms, true)?
+                } else {
+                    fail HarnessError.ResumeUnsupported {
+                        message: "ACP agent supports neither session/resume nor session/load",
+                    }
+                }
+            },
+        }
+
+        let cfg_opts: Vec<AcpConfigOption> = []
+        let sess_doc_res: Result<std.json.Doc, std.json.Bad> = try {
+            std.json.Doc.parse(sess_raw)?
+        }
+        match sess_doc_res {
+            .Ok(doc) => {
+                cfg_opts = parse_config_options_from_node(doc.root())
+            },
+            .Err(_) => {},
+        }
+
+        // 3. ALWAYS re-apply config overrides by category (model -> thought_level -> mode)
+        apply_single_config_override(
+            mut child,
+            mut pending,
+            mut next_id,
+            mut cfg_opts,
+            active_sid,
+            "model",
+            desired_model,
+            timeout_ms,
+        )?
+        apply_single_config_override(
+            mut child,
+            mut pending,
+            mut next_id,
+            mut cfg_opts,
+            active_sid,
+            "thought_level",
+            desired_thought,
+            timeout_ms,
+        )?
+        apply_single_config_override(
+            mut child,
+            mut pending,
+            mut next_id,
+            mut cfg_opts,
+            active_sid,
+            "mode",
+            desired_mode,
+            timeout_ms,
+        )?
+
+        (caps, active_sid, cfg_opts)
+    }
+
+    match setup_res {
+        .Ok((caps, active_sid, cfg_opts)) => {
+            c.capabilities = caps
+            c.session_id = .Some(active_sid)
+            c.config_options = cfg_opts
+            c.next_id = next_id
+            c.pending_stdout = move pending
+            c.last_active_ns = std.sys.Clock.now()
+            let prev: Option<std.sys.IoChild> = std.mem.replace<Option<std.sys.IoChild>>(mut c.child, .Some(move child))
+            match prev {
+                .None => {},
+                .Some(old_ch) => std.sys.IoChild.abort(move old_ch),
+            }
+        },
+        .Err(err) => {
+            std.sys.IoChild.abort(move child)
+            fail err
+        },
+    }
+}
+
+priv fn parse_permission_prompt(params_raw: str, fallback_sid: str) -> PermissionPrompt {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        std.json.Doc.parse(params_raw)?
+    }
+    let doc: std.json.Doc = match doc_res {
+        .Ok(d) => d,
+        .Err(_) => return PermissionPrompt {
+            session_id: fallback_sid.clone(),
+            tool_call_id: "",
+            title: "unknown tool",
+            kind: "execute",
+        },
+    }
+    let root: std.json.DocNode = doc.root()
+    let session_id: str = match root.get("sessionId") {
+        .Some(n) => n.as_str() ?? fallback_sid.clone(),
+        .None => fallback_sid.clone(),
+    }
+    let tool_call_id: str = ""
+    let title: str = ""
+    let kind: str = ""
+    let locations: Vec<str> = []
+    let raw_input_json: str = "{}"
+
+    match root.get("toolCall") {
+        .Some(tc) => {
+            match tc.get("toolCallId") {
+                .Some(n) => tool_call_id = n.as_str() ?? "",
+                .None => {},
+            }
+            match tc.get("title") {
+                .Some(n) => title = n.as_str() ?? "",
+                .None => {},
+            }
+            match tc.get("kind") {
+                .Some(n) => kind = n.as_str() ?? "",
+                .None => {},
+            }
+            match tc.get("rawInput") {
+                .Some(n) => raw_input_json = std.text.from_utf8_lossy(n.raw_bytes()),
+                .None => {},
+            }
+            match tc.get("locations") {
+                .Some(locs) => {
+                    if locs.is_array() {
+                        let it: std.json.DocElems = locs.elems()
+                        loop {
+                            match it.next(locs) {
+                                .None => break,
+                                .Some(loc) => {
+                                    match loc.get("path") {
+                                        .Some(p) => {
+                                            match p.as_str() {
+                                                .Some(ps) => locations.push(ps),
+                                                .None => {},
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+
+    let options: Vec<PermissionOption> = []
+    match root.get("options") {
+        .Some(opts_node) => {
+            if opts_node.is_array() {
+                let it: std.json.DocElems = opts_node.elems()
+                loop {
+                    match it.next(opts_node) {
+                        .None => break,
+                        .Some(opt) => {
+                            let oid: str = match opt.get("optionId") {
+                                .Some(n) => n.as_str() ?? "",
+                                .None => "",
+                            }
+                            let name: str = match opt.get("name") {
+                                .Some(n) => n.as_str() ?? "",
+                                .None => "",
+                            }
+                            let okind: str = match opt.get("kind") {
+                                .Some(n) => n.as_str() ?? "",
+                                .None => "",
+                            }
+                            if !oid.is_empty() {
+                                options.push(PermissionOption {
+                                    option_id: oid,
+                                    name,
+                                    kind: okind,
+                                })
+                            }
+                        },
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+
+    PermissionPrompt {
+        session_id,
+        tool_call_id,
+        title,
+        kind,
+        locations,
+        raw_input_json,
+        options,
+    }
+}
+
+priv fn is_terminal_tool_status(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "error" || status == "cancelled"
+}
+
+priv fn handle_session_update(
+    params_raw: str,
+    mut reply_text: str,
+    mut tool_events: Vec<ToolEvent>,
+    mut started_ids: Vec<str>,
+    on_event: |AcpLifecycleEvent| -> (),
+) {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        std.json.Doc.parse(params_raw)?
+    }
+    let doc: std.json.Doc = match doc_res {
+        .Ok(d) => d,
+        .Err(_) => return,
+    }
+    let upd: std.json.DocNode = match doc.root().get("update") {
+        .Some(u) => u,
+        .None => return,
+    }
+    let kind_name: str = match upd.get("sessionUpdate") {
+        .Some(n) => n.as_str() ?? "",
+        .None => return,
+    }
+
+    if kind_name == "agent_message_chunk" {
+        match upd.get("content") {
+            .Some(content) => {
+                let ctype: str = match content.get("type") {
+                    .Some(t) => t.as_str() ?? "",
+                    .None => "",
+                }
+                if ctype == "text" {
+                    match content.get("text") {
+                        .Some(tn) => {
+                            match tn.as_str() {
+                                .Some(delta) => {
+                                    if !delta.is_empty() {
+                                        reply_text.push(delta)
+                                        on_event(AcpLifecycleEvent.TextDelta { text: delta })
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    } else if kind_name == "tool_call" || kind_name == "tool_call_update" {
+        let tc_id: str = match upd.get("toolCallId") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        let title: str = match upd.get("title") {
+            .Some(n) => n.as_str() ?? "",
+            .None => match upd.get("name") {
+                .Some(nm) => nm.as_str() ?? "",
+                .None => "",
+            },
+        }
+        let kind: str = match upd.get("kind") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        let status: str = match upd.get("status") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        tool_events.push(ToolEvent {
+            tool_call_id: tc_id.clone(),
+            title: title.clone(),
+            kind: kind.clone(),
+            status: status.clone(),
+        })
+        if is_terminal_tool_status(status) {
+            on_event(AcpLifecycleEvent.ToolExecFinished {
+                tool_call_id: tc_id,
+                title,
+                kind,
+                status,
+            })
+        } else if kind_name == "tool_call" || status == "in_progress" || status == "running" {
+            if !started_ids.contains(tc_id) {
+                started_ids.push(tc_id.clone())
+                on_event(AcpLifecycleEvent.ToolExecStarted {
+                    tool_call_id: tc_id,
+                    title,
+                    kind,
+                })
+            }
+        }
+    }
+}
+
+/// Executes one `session/prompt` turn over ACP, automatically waking/resuming if suspended.
+/// Handles bidirectional `session/request_permission` via `on_permission` and streams lifecycle
+/// events (`TextDelta`, `PermissionRequested`, `ToolExecStarted`, `ToolExecFinished`) to `on_event`.
+pub fn AcpClient.prompt(
+    mut c: AcpClient,
+    text: str,
+    timeout_ms: u64,
+    on_permission: |PermissionPrompt| -> PermissionChoice,
+    on_event: |AcpLifecycleEvent| -> (),
+) -> TurnOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { HarnessError } {
+    if !c.child.is_some() {
+        c.resume(timeout_ms)?
+    }
+    let sid: str = match c.session_id {
+        .Some(s) => s.clone(),
+        .None => fail HarnessError.ProtocolError { message: "ACP session_id missing after resume" },
+    }
+    let req_id: jsonrpc.Id = alloc_id(mut c)
+    let child_opt: Option<std.sys.IoChild> = std.mem.replace<Option<std.sys.IoChild>>(mut c.child, .None)
+    let child: std.sys.IoChild = match child_opt {
+        .Some(ch) => move ch,
+        .None => fail HarnessError.ProtocolError { message: "ACP child missing after resume" },
+    }
+    let pending: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.pending_stdout, std.bytes.Bytes.new())
+
+    let turn_res: Result<TurnOutput, HarnessError> = try {
+        let blocks: Vec<AcpPromptBlock> = [AcpPromptBlock { r#type: "text", text: text.clone() }]
+        send_jsonrpc_request<AcpPromptParams>(
+            mut child,
+            req_id.clone(),
+            "session/prompt",
+            AcpPromptParams {
+                sessionId: sid.clone(),
+                prompt: blocks,
+            },
+        )?
+
+        let reply_text: str = ""
+        let tool_events: Vec<ToolEvent> = []
+        let started_ids: Vec<str> = []
+        let opts: jsonrpc.Options = jsonrpc.Options.default()
+        let stop_reason: str = "end_turn"
+
+        loop {
+            let line_opt: Option<str> = read_child_line(mut child, mut pending, timeout_ms)?
+            let line: str = match line_opt {
+                .Some(l) => l,
+                .None => fail HarnessError.ProtocolError {
+                    message: "ACP child closed stdout during session/prompt",
+                },
+            }
+            let trimmed: str = line.trim()
+            if trimmed.is_empty() || !trimmed.starts_with("{") {
+                continue
+            }
+            let msg_res: Result<jsonrpc.Message, jsonrpc.Error> = try {
+                jsonrpc.parse_message_bytes_with(trimmed, opts)?
+            }
+            let msg: jsonrpc.Message = match msg_res {
+                .Ok(m) => m,
+                .Err(_) => continue,
+            }
+
+            match msg {
+                jsonrpc.Message.Notification { notification } => {
+                    if notification.method == "session/update" {
+                        match notification.params {
+                            .Some(praw) => {
+                                handle_session_update(
+                                    praw,
+                                    mut reply_text,
+                                    mut tool_events,
+                                    mut started_ids,
+                                    on_event,
+                                )
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                jsonrpc.Message.Request { request } => {
+                    if request.method == "session/request_permission" {
+                        let praw: str = request.params ?? "{}"
+                        let prompt_obj: PermissionPrompt = parse_permission_prompt(praw, sid)
+                        on_event(AcpLifecycleEvent.PermissionRequested { prompt: prompt_obj.clone() })
+                        let choice: PermissionChoice = on_permission(prompt_obj)
+                        send_permission_reply(mut child, request.id, choice)?
+                    } else {
+                        send_method_not_found(mut child, request.id, request.method)?
+                    }
+                },
+                jsonrpc.Message.Response { response } => {
+                    if response.id == req_id {
+                        match response.outcome {
+                            jsonrpc.Outcome.Result { raw } => {
+                                let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+                                    std.json.Doc.parse(raw)?
+                                }
+                                match doc_res {
+                                    .Ok(doc) => {
+                                        match doc.root().get("stopReason") {
+                                            .Some(sr) => stop_reason = sr.as_str() ?? "end_turn",
+                                            .None => {},
+                                        }
+                                    },
+                                    .Err(_) => {},
+                                }
+                                break
+                            },
+                            jsonrpc.Outcome.Error { error } => fail HarnessError.RpcError {
+                                code: error.code,
+                                message: error.message,
+                            },
+                        }
+                    }
+                },
+            }
+        }
+
+        TurnOutput {
+            session_id: sid.clone(),
+            text: reply_text,
+            stop_reason,
+            tool_events,
+        }
+    }
+
+    match turn_res {
+        .Ok(output) => {
+            c.last_active_ns = std.sys.Clock.now()
+            c.pending_stdout = move pending
+            let prev: Option<std.sys.IoChild> = std.mem.replace<Option<std.sys.IoChild>>(mut c.child, .Some(move child))
+            match prev {
+                .None => {},
+                .Some(old_ch) => std.sys.IoChild.abort(move old_ch),
+            }
+            output
+        },
+        .Err(err) => {
+            // Abort broken child on protocol/timeout/IO error so next turn cleanly wakes via cold resume.
+            std.sys.IoChild.abort(move child)
+            fail err
+        },
+    }
+}
+
+/// Checks an Antigravity CLI `settings.json` file and returns a warning if `toolPermission` is
+/// `"always-proceed"`, which silently bypasses ACP `session/request_permission` callbacks.
+pub fn check_agy_always_proceed_warning(settings_path: str) -> Option<str> needs { std.sys.Fs } {
+    if settings_path.is_empty() {
+        return .None
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(settings_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .None
+    }
+    let text: str = try {
+        std.sys.Fs.read_text(settings_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match doc.root().get("toolPermission") {
+        .Some(tp) => {
+            if (tp.as_str() ?? "") == "always-proceed" {
+                return .Some("Warning: Antigravity settings at ${settings_path} has toolPermission set to \"always-proceed\", which bypasses ACP session/request_permission callbacks. Change toolPermission or pass --cli_dir_name for strict permission gating.")
+            }
+            .None
+        },
+        .None => .None,
+    }
+}

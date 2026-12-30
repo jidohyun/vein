@@ -1,0 +1,152 @@
+namespace vein_harness
+
+/// Maximum line length accepted on harness stdout (16 MiB).
+pub const MAX_HARNESS_LINE_BYTES: u64 = 16_777_216u64;
+
+priv const STRIP_SSL_CERT_FILE: str = "SSL_CERT_FILE";
+priv const STRIP_SSL_CERT_DIR: str = "SSL_CERT_DIR";
+priv const STRIP_NODE_EXTRA_CA: str = "NODE_EXTRA_CA_CERTS";
+
+priv fn key_is_stripped(key: str, extra_strip: [str]) -> bool {
+    if key == STRIP_SSL_CERT_FILE || key == STRIP_SSL_CERT_DIR || key == STRIP_NODE_EXTRA_CA {
+        return true
+    }
+    for i in 0u64..extra_strip.len() {
+        if key == extra_strip[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds a scrubbed `KEY=VALUE` child environment stripping CA override vars and `extra_strip`.
+pub fn build_child_env(extra_strip: [str]) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity<str>(vars.len())
+    for i in 0u64..vars.len() {
+        let (k, v) = vars[i]
+        if !key_is_stripped(k, extra_strip) {
+            out.push("${k}=${v}")
+        }
+    }
+    out
+}
+
+pub fn io_err_msg(err: std.sys.IoError) -> str {
+    let kind_s: str = match err.kind {
+        std.sys.IoKind.NotFound => "not found",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.TimedOut => "timed out",
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.Invalid => "invalid argument",
+        _ => "io error",
+    }
+    if err.path.is_empty() {
+        kind_s
+    } else {
+        "${kind_s}: ${err.path}"
+    }
+}
+
+pub fn exit_code_i32(status: std.sys.Exit) -> i32 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i64().to_i32(),
+        std.sys.Exit.Signal { number } => 0i32 - number.to_i64().to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pop_line_from_buf(mut pending: std.bytes.Bytes, nl_idx: u64) -> str {
+    let view: [u8] = pending.view_of()
+    let line_end: u64 = if nl_idx > 0u64 && view[nl_idx - 1u64] == 13u8 {
+        nl_idx - 1u64
+    } else {
+        nl_idx
+    }
+    let line: str = std.text.from_utf8_lossy(view[0u64..line_end])
+    let rest_start: u64 = nl_idx + 1u64
+    let total: u64 = view.len()
+    let next_buf: std.bytes.Bytes = if rest_start < total {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total - rest_start)
+        b.push_bytes(view[rest_start..total])
+        b
+    } else {
+        std.bytes.Bytes.new()
+    }
+    pending = move next_buf
+    line
+}
+
+/// Reads one newline-delimited UTF-8 line from `child` stdout within `timeout_ms`.
+/// Returns `.None` on clean EOF with no buffered trailing bytes.
+pub fn read_child_line(
+    mut child: std.sys.IoChild,
+    mut pending: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> Option<str> needs { std.sys.Clock } fails { HarnessError } {
+    let started_ns: u64 = std.sys.Clock.now()
+    let budget_ns: u64 = if timeout_ms > 0u64 {
+        timeout_ms * 1_000_000u64
+    } else {
+        60_000_000_000u64
+    }
+
+    loop {
+        match find_newline(pending.view_of()) {
+            .Some(nl) => return .Some(pop_line_from_buf(mut pending, nl)),
+            .None => {},
+        }
+        if pending.len() >= MAX_HARNESS_LINE_BYTES {
+            fail HarnessError.ProtocolError {
+                message: "harness stdout line exceeded 16 MiB limit",
+            }
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = if now_ns > started_ns { now_ns - started_ns } else { 0u64 }
+        if elapsed_ns >= budget_ns {
+            fail HarnessError.TimedOut {
+                message: "timed out waiting for harness stdout line after ${timeout_ms} ms",
+            }
+        }
+        let rem_ns: u64 = budget_ns - elapsed_ns
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+        let n: u64 = try {
+            child.read_stdout_within(mut chunk, rem_ns)?
+        } catch {
+            err => {
+                if err.kind is std.sys.IoKind.TimedOut {
+                    fail HarnessError.TimedOut {
+                        message: "timed out waiting for harness stdout line after ${timeout_ms} ms",
+                    }
+                }
+                fail HarnessError.IoFailed { message: io_err_msg(err) }
+            },
+        }
+        if n == 0u64 {
+            if pending.is_empty() {
+                return .None
+            }
+            let view: [u8] = pending.view_of()
+            let end_idx: u64 = if view.len() > 0u64 && view[view.len() - 1u64] == 13u8 {
+                view.len() - 1u64
+            } else {
+                view.len()
+            }
+            let last_line: str = std.text.from_utf8_lossy(view[0u64..end_idx])
+            pending.clear()
+            return .Some(last_line)
+        }
+        pending.push_bytes(chunk.view_of())
+    }
+}

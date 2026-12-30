@@ -1,0 +1,385 @@
+namespace vein_journal
+
+@derive(Show)
+priv struct TestFail {
+    msg: str,
+}
+
+priv fn run_tla_blood_trace(cfg_path: str, trace_path: str) -> std.sys.Output needs { std.sys.Process } fails { TestFail } {
+    let cmd = std.sys.command("/Users/dnp-jidohyun/Developer/tla-blood/tla-blood")
+    std.sys.arg(mut cmd, "/Users/dnp-jidohyun/Developer/vein/spec/Vein.tla")
+    std.sys.arg(mut cmd, "-config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "-trace")
+    std.sys.arg(mut cmd, trace_path)
+    std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail TestFail { msg: "tla-blood exited nonzero: stdout=${output.stdout} stderr=${output.stderr}" },
+        e => fail TestFail { msg: "tla-blood io error: ${e}" },
+    }
+}
+
+priv fn step_and_log(
+    mut state: vein_core.EngineState,
+    w: JournalWriter,
+    action: vein_core.Action,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { JournalError } {
+    let act_name = action.name()
+    let act_lane = action.lane_id()
+    vein_core.apply(mut state, action) catch {
+        e => fail JournalError.Transition { message: "${e.action}: ${e.message}" }
+    }
+    w.append_state(state, act_name, act_lane, ts_ms)?
+}
+
+test "fixed-lane full lifecycle simulation passes replay and tla-blood -trace directly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-journal-fixed-")?
+        let jpath = std.path.join(tmp.path(), "journal.ndjson")
+        let res: Result<(), JournalError> = try {
+            let w = JournalWriter.open(jpath)?
+            let state = vein_core.EngineState.init(2u64, ["l1", "l2"])
+            w.append_init(state, 1000u64)?
+
+            // Lead turn + launch l1 and l2
+            step_and_log(mut state, w, vein_core.Action.LeadEnqueue, 1010u64)?
+            step_and_log(mut state, w, vein_core.Action.LeadStartTurn, 1020u64)?
+            step_and_log(mut state, w, vein_core.Action.LaunchLane("l1"), 1030u64)?
+            step_and_log(mut state, w, vein_core.Action.LaunchLane("l2"), 1040u64)?
+            step_and_log(mut state, w, vein_core.Action.LeadFinishTurn, 1050u64)?
+
+            // Stuttering step (e.g. runtime metadata update)
+            w.append_stutter(state, 1055u64)?
+
+            // Permission deny -> retry -> approve -> exec -> finish
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("l1"), 1060u64)?
+            step_and_log(mut state, w, vein_core.Action.StartLaneTurn("l1"), 1070u64)?
+            step_and_log(mut state, w, vein_core.Action.RequestPermission("l1"), 1080u64)?
+            step_and_log(mut state, w, vein_core.Action.DenyPermission("l1"), 1090u64)?
+            step_and_log(mut state, w, vein_core.Action.RequestPermission("l1"), 1100u64)?
+            step_and_log(mut state, w, vein_core.Action.ApprovePermission("l1"), 1110u64)?
+            step_and_log(mut state, w, vein_core.Action.ExecApprovedTool("l1"), 1120u64)?
+            step_and_log(mut state, w, vein_core.Action.FinishApprovedTool("l1"), 1130u64)?
+            step_and_log(mut state, w, vein_core.Action.FinishLaneTurn("l1"), 1140u64)?
+
+            // Concurrent queue + pause + resume + human takeover + hand back
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("l1"), 1150u64)?
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("l1"), 1160u64)?
+            step_and_log(mut state, w, vein_core.Action.StartLaneTurn("l1"), 1170u64)?
+            step_and_log(mut state, w, vein_core.Action.PauseLane("l1"), 1180u64)?
+            step_and_log(mut state, w, vein_core.Action.ResumeLane("l1"), 1190u64)?
+            step_and_log(mut state, w, vein_core.Action.HumanTakeover("l1"), 1200u64)?
+            step_and_log(mut state, w, vein_core.Action.HandBackToDaemon("l1"), 1210u64)?
+            step_and_log(mut state, w, vein_core.Action.StartLaneTurn("l1"), 1220u64)?
+            step_and_log(mut state, w, vein_core.Action.FinishLaneTurn("l1"), 1230u64)?
+
+            // Done-claim -> hook failure -> retry -> objection -> approve close
+            step_and_log(mut state, w, vein_core.Action.ClaimDone("l1"), 1240u64)?
+            step_and_log(mut state, w, vein_core.Action.VerifyDoneFail("l1"), 1250u64)?
+            step_and_log(mut state, w, vein_core.Action.ClaimDone("l1"), 1260u64)?
+            step_and_log(mut state, w, vein_core.Action.VerifyDonePass("l1"), 1270u64)?
+            step_and_log(mut state, w, vein_core.Action.ObjectDone("l1"), 1280u64)?
+            step_and_log(mut state, w, vein_core.Action.ClaimDone("l1"), 1290u64)?
+            step_and_log(mut state, w, vein_core.Action.VerifyDonePass("l1"), 1300u64)?
+            step_and_log(mut state, w, vein_core.Action.ApproveClose("l1"), 1310u64)?
+
+            // Mid-turn crash + replay recovery + timeout close on l2
+            step_and_log(mut state, w, vein_core.Action.LeadEnqueue, 1320u64)?
+            step_and_log(mut state, w, vein_core.Action.LeadStartTurn, 1330u64)?
+            step_and_log(mut state, w, vein_core.Action.LeadEnqueue, 1340u64)?
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("l2"), 1350u64)?
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("l2"), 1360u64)?
+            step_and_log(mut state, w, vein_core.Action.StartLaneTurn("l2"), 1370u64)?
+            step_and_log(mut state, w, vein_core.Action.RequestPermission("l2"), 1380u64)?
+            step_and_log(mut state, w, vein_core.Action.ApprovePermission("l2"), 1390u64)?
+            step_and_log(mut state, w, vein_core.Action.ExecApprovedTool("l2"), 1400u64)?
+
+            // Unclean crash recovery via replay_journal + recover_after_replay
+            let replayed = replay_journal(jpath)?
+            assert replayed.lead_active_turn == 1u64
+            assert replayed.lead_queue == 1u64
+            recover_after_replay(mut replayed, w, 1410u64)?
+            assert replayed.daemon_state == vein_core.DaemonState.Running
+            assert replayed.lead_active_turn == 0u64
+            assert replayed.lead_queue == 1u64
+
+            // Drain remaining work on lead and l2 to ObjectionTimeoutClose
+            step_and_log(mut replayed, w, vein_core.Action.LeadStartTurn, 1420u64)?
+            step_and_log(mut replayed, w, vein_core.Action.LeadFinishTurn, 1430u64)?
+            step_and_log(mut replayed, w, vein_core.Action.StartLaneTurn("l2"), 1440u64)?
+            step_and_log(mut replayed, w, vein_core.Action.FinishLaneTurn("l2"), 1450u64)?
+            step_and_log(mut replayed, w, vein_core.Action.ClaimDone("l2"), 1460u64)?
+            step_and_log(mut replayed, w, vein_core.Action.VerifyDonePass("l2"), 1470u64)?
+            step_and_log(mut replayed, w, vein_core.Action.ObjectionTimeoutClose("l2"), 1480u64)?
+
+            let final_replayed = replay_journal(jpath)?
+            assert final_replayed == replayed
+            ()
+        }
+        let tla_res: Result<str, TestFail> = match res {
+            .Ok(()) => {
+                let out_res: Result<std.sys.Output, TestFail> = try {
+                    run_tla_blood_trace("/Users/dnp-jidohyun/Developer/vein/spec/Vein.cfg", jpath)?
+                }
+                match out_res {
+                    .Ok(out) => .Ok(out.stdout),
+                    .Err(e) => .Err(e),
+                }
+            },
+            .Err(e) => .Err(TestFail { msg: "journal error: ${e}" }),
+        }
+        std.r#test.TempDir.close(move tmp)?
+        match tla_res {
+            .Ok(stdout) => assert stdout.contains("Trace validation completed."),
+            .Err(e) => std.r#test.fail_msg(e.msg),
+        }
+    }
+}
+
+test "dynamic lane IDs introduced mid-journal export cleanly and pass tla-blood -trace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-journal-dyn-")?
+        let jpath = std.path.join(tmp.path(), "live-journal.ndjson")
+        let trace_path = std.path.join(tmp.path(), "exported.ndjson")
+        let cfg_path = std.path.join(tmp.path(), "exported.cfg")
+
+        let sim_res: Result<ExportSummary, JournalError> = try {
+            let w = JournalWriter.open(jpath)?
+            // Start with ZERO lanes registered at boot and max_queue = 4
+            let state = vein_core.EngineState.empty(4u64)
+            w.append_init(state, 2000u64)?
+
+            // Dynamically launch lane-auth after step 1 and queue 3 messages (> default MaxQueue 2)
+            step_and_log(mut state, w, vein_core.Action.LaunchLane("lane-auth"), 2010u64)?
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("lane-auth"), 2020u64)?
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("lane-auth"), 2030u64)?
+            step_and_log(mut state, w, vein_core.Action.EnqueueLaneMsg("lane-auth"), 2040u64)?
+
+            // Dynamically launch lane-docs even later
+            step_and_log(mut state, w, vein_core.Action.LaunchLane("lane-docs"), 2050u64)?
+            step_and_log(mut state, w, vein_core.Action.StartLaneTurn("lane-auth"), 2060u64)?
+            step_and_log(mut state, w, vein_core.Action.FinishLaneTurn("lane-auth"), 2070u64)?
+            step_and_log(mut state, w, vein_core.Action.StartLaneTurn("lane-auth"), 2080u64)?
+            step_and_log(mut state, w, vein_core.Action.FinishLaneTurn("lane-auth"), 2090u64)?
+            step_and_log(mut state, w, vein_core.Action.StartLaneTurn("lane-auth"), 2100u64)?
+            step_and_log(mut state, w, vein_core.Action.FinishLaneTurn("lane-auth"), 2110u64)?
+            step_and_log(mut state, w, vein_core.Action.ClaimDone("lane-auth"), 2120u64)?
+            step_and_log(mut state, w, vein_core.Action.VerifyDonePass("lane-auth"), 2130u64)?
+            step_and_log(mut state, w, vein_core.Action.ApproveClose("lane-auth"), 2140u64)?
+
+            // Replay live journal directly
+            let replayed = replay_journal(jpath)?
+            assert replayed.lanes.len() == 2u64
+            assert replayed.max_queue == 3u64
+
+            // Export backfilled TLA+ trace + .cfg
+            export_tla_trace(jpath, trace_path, cfg_path)?
+        }
+
+        let check_res: Result<(ExportSummary, str, str), TestFail> = match sim_res {
+            .Ok(summary) => {
+                let first_line_res: Result<str, JournalError> = try {
+                    let lines = read_journal_lines(trace_path)?
+                    lines[0].clone()
+                }
+                let run_res: Result<std.sys.Output, TestFail> = try {
+                    run_tla_blood_trace(cfg_path, trace_path)?
+                }
+                match (first_line_res, run_res) {
+                    (.Ok(line1), .Ok(out)) => .Ok((summary, line1, out.stdout)),
+                    (.Err(e), _) => .Err(TestFail { msg: "read exported trace failed: ${e}" }),
+                    (_, .Err(e)) => .Err(e),
+                }
+            },
+            .Err(e) => .Err(TestFail { msg: "sim failed: ${e}" }),
+        }
+        std.r#test.TempDir.close(move tmp)?
+
+        match check_res {
+            .Ok((summary, line1, stdout)) => {
+                assert summary.steps == 15u64
+                assert summary.max_queue == 3u64
+                assert summary.lanes.len() == 2u64
+                assert summary.lanes[0] == "lane-auth"
+                assert summary.lanes[1] == "lane-docs"
+                // Step 1 must have backfilled both lanes as Unlaunched
+                assert line1.contains("\"laneState\":{\"lane-auth\":\"Unlaunched\",\"lane-docs\":\"Unlaunched\"}")
+                assert stdout.contains("Trace validation completed. 15 steps verified.")
+            },
+            .Err(e) => std.r#test.fail_msg(e.msg),
+        }
+    }
+}
+
+test "atomic snapshot save and load preserves full EngineState and runtime metadata" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-snap-")?
+        let snap_path = std.path.join(tmp.path(), "state/snapshot.json")
+        let state = vein_core.EngineState.init(8u64, ["lane-api"])
+        let res: Result<vein_core.EngineState, TestFail> = try {
+            vein_core.apply(mut state, vein_core.Action.LaunchLane("lane-api")) catch { e => fail TestFail { msg: "${e}" } }
+            vein_core.set_lane_metadata(
+                mut state,
+                "lane-api",
+                vein_core.LaneMetadata {
+                    harness: "agy",
+                    cwd: "/tmp/repo",
+                    channel_id: "C123",
+                    thread_id: "1700000.001",
+                    permission_profile: "worker-std",
+                    model: "gemini-4-neon",
+                    thought_level: "high",
+                    mode: "default",
+                },
+            ) catch { e => fail TestFail { msg: "${e}" } }
+            vein_core.set_lane_session_id(mut state, "lane-api", "sess-uuid-42") catch { e => fail TestFail { msg: "${e}" } }
+            vein_core.set_lane_notes(mut state, "lane-api", "ready", "all checks green") catch { e => fail TestFail { msg: "${e}" } }
+            save_snapshot_atomic(snap_path, state) catch { e => fail TestFail { msg: "${e}" } }
+            load_snapshot(snap_path) catch { e => fail TestFail { msg: "${e}" } }
+        }
+        std.r#test.TempDir.close(move tmp)?
+        match res {
+            .Ok(loaded) => {
+                assert loaded == state
+                let rec = loaded.lanes.get("lane-api")?
+                assert rec.harness == "agy"
+                assert rec.session_id == "sess-uuid-42"
+                assert rec.last_evidence == "all checks green"
+            },
+            .Err(e) => std.r#test.fail_msg(e.msg),
+        }
+    }
+}
+
+test "load_config_file supports both TOML and JSON configs and rejects invalid configs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-cfg-")?
+        let toml_path = std.path.join(tmp.path(), "vein.toml")
+        let json_path = std.path.join(tmp.path(), "vein.json")
+        let bad_path = std.path.join(tmp.path(), "bad.toml")
+
+        let toml_text = r#"
+socket_path = "/tmp/vein-toml.sock"
+data_dir = "/tmp/vein-toml-data"
+max_queue = 12
+idle_timeout_secs = 240
+objection_window_secs = 300
+
+[lead]
+harness = "agy-lead"
+cwd = "/tmp/work"
+model = "gemini-4-carbon"
+thought_level = "high"
+permission_profile = "lead-ro"
+
+[[harnesses]]
+name = "agy-lead"
+kind = "acp"
+preset = "agy"
+
+[[harnesses]]
+name = "claude-worker"
+kind = "cli_ndjson"
+preset = "claude"
+idle_timeout_secs = 120
+
+[[channels]]
+name = "main-slack"
+platform = "slack"
+bot_token_env = "SLACK_BOT_TOKEN"
+app_token_env = "SLACK_APP_TOKEN"
+
+[[permissions]]
+profile = "lead-ro"
+role = "lead"
+default_decision = "deny"
+allow_tools = ["read_file", "list_dir"]
+
+[hooks.verify_done]
+command = "/bin/sh"
+args = ["-c", "exit 0"]
+timeout_ms = 5000
+"#
+
+        let json_text = r#"{
+  "socket_path": "/tmp/vein-json.sock",
+  "data_dir": "/tmp/vein-json-data",
+  "max_queue": 10,
+  "idle_timeout_secs": 300,
+  "objection_window_secs": 300,
+  "lead": {
+    "harness": "codex-lead",
+    "cwd": ".",
+    "permission_profile": "lead-ro"
+  },
+  "harnesses": [
+    { "name": "codex-lead", "kind": "cli_ndjson", "preset": "codex" }
+  ],
+  "channels": [
+    { "name": "main-discord", "platform": "discord", "bot_token_env": "DISCORD_BOT_TOKEN" }
+  ],
+  "permissions": [
+    { "profile": "lead-ro", "role": "lead", "default_decision": "deny" }
+  ],
+  "hooks": {}
+}"#
+
+        let bad_toml = r#"
+socket_path = ""
+max_queue = 0
+"#
+
+        let res: Result<(vein_core.VeinConfig, vein_core.VeinConfig, bool), TestFail> = try {
+            std.sys.write_text(toml_path, toml_text) catch { e => fail TestFail { msg: "${e}" } }
+            std.sys.write_text(json_path, json_text) catch { e => fail TestFail { msg: "${e}" } }
+            std.sys.write_text(bad_path, bad_toml) catch { e => fail TestFail { msg: "${e}" } }
+
+            let c_toml = load_config_file(toml_path) catch { e => fail TestFail { msg: "toml load failed: ${e}" } }
+            let c_json = load_config_file(json_path) catch { e => fail TestFail { msg: "json load failed: ${e}" } }
+            let bad_res: Result<vein_core.VeinConfig, JournalError> = try {
+                load_config_file(bad_path)?
+            }
+            (c_toml, c_json, bad_res.is_err())
+        }
+        std.r#test.TempDir.close(move tmp)?
+
+        match res {
+            .Ok((c_toml, c_json, bad_rejected)) => {
+                assert c_toml.socket_path == "/tmp/vein-toml.sock"
+                assert c_toml.max_queue == 12u64
+                assert c_toml.lead.harness == "agy-lead"
+                assert c_toml.harnesses.len() == 2u64
+                assert c_toml.channels.len() == 1u64
+                assert c_toml.hooks.verify_done.is_some()
+
+                assert c_json.socket_path == "/tmp/vein-json.sock"
+                assert c_json.max_queue == 10u64
+                assert c_json.lead.harness == "codex-lead"
+                assert c_json.channels[0].platform == "discord"
+
+                assert bad_rejected
+            },
+            .Err(e) => std.r#test.fail_msg(e.msg),
+        }
+    }
+}
+
+test "corrupted journal transition is rejected by replay_journal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein-bad-journal-")?
+        let jpath = std.path.join(tmp.path(), "bad.ndjson")
+        let bad_content = r#"{"seq":1,"ts":1000,"action":"Init","daemonState":"Running","leadActiveTurn":0,"leadQueue":0,"laneState":{"l1":"Unlaunched"},"laneActiveTurn":{"l1":0},"laneQueue":{"l1":0},"lanePerm":{"l1":"None"},"laneExec":{"l1":false},"laneVerified":{"l1":false},"laneCloseAuth":{"l1":"None"}}
+{"seq":2,"ts":1010,"action":"ApproveClose","lane":"l1","daemonState":"Running","leadActiveTurn":0,"leadQueue":0,"laneState":{"l1":"Closed"},"laneActiveTurn":{"l1":0},"laneQueue":{"l1":0},"lanePerm":{"l1":"None"},"laneExec":{"l1":false},"laneVerified":{"l1":false},"laneCloseAuth":{"l1":"Approved"}}
+"#
+        let write_ok: Result<(), std.sys.IoError> = try {
+            std.sys.write_text(jpath, bad_content)?
+            ()
+        }
+        let rep_res: Result<vein_core.EngineState, JournalError> = try {
+            replay_journal(jpath)?
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert write_ok.is_ok()
+        assert rep_res.is_err()
+    }
+}

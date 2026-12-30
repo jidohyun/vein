@@ -1,0 +1,273 @@
+namespace vein_harness
+
+priv fn profile_with_mock(base: HarnessProfile, script_path: str) -> HarnessProfile {
+    let args: Vec<str> = [script_path.clone()]
+    for i in 0u64..base.args.len() {
+        args.push(base.args[i].clone())
+    }
+    let resume_args: Vec<str> = [script_path.clone()]
+    for i in 0u64..base.resume_args.len() {
+        resume_args.push(base.resume_args[i].clone())
+    }
+    HarnessProfile {
+        name: base.name.clone(),
+        kind: base.kind,
+        command: "/bin/sh",
+        args,
+        resume_args,
+        model: base.model.clone(),
+        thought_level: base.thought_level.clone(),
+        mode: base.mode.clone(),
+        sandbox: base.sandbox.clone(),
+        idle_timeout_ms: base.idle_timeout_ms,
+        env_strip: base.env_strip.clone(),
+        session_dir: base.session_dir.clone(),
+        preset: base.preset.clone(),
+    }
+}
+
+priv fn write_lines(path: str, lines: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body: str = ""
+    for i in 0u64..lines.len() {
+        body.push(lines[i])
+        body.push("\n")
+    }
+    std.sys.write_text(path, body)?
+}
+
+test "CLI presets encode all verified gotchas and pass Turn 1 + Turn 2 resume" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-cli-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        // 1. agy preset: -p <prompt> and --conversation <sid>
+        let agy_sh: str = dir.join("mock_agy.sh")?
+        write_lines(
+            agy_sh,
+            [
+                "#!/bin/sh",
+                "if [ -n \"$$SSL_CERT_FILE\" ]; then exit 42; fi",
+                "is_resume=0",
+                "prev=''",
+                "prompt=''",
+                "for a in \"$$@\"; do",
+                "  if [ \"$$prev\" = \"-p\" ]; then prompt=\"$$a\"; fi",
+                "  if [ \"$$prev\" = \"--conversation\" ]; then is_resume=1; sid=\"$$a\"; fi",
+                "  prev=\"$$a\"",
+                "done",
+                "if [ \"$$is_resume\" = \"0\" ]; then",
+                "  printf '{\"event\":\"init\",\"conversation_id\":\"agy-cid-1\"}\\n'",
+                "  printf '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"AGY_T1:\"}}\\n'",
+                "  printf '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-cid-1\",\"status\":\"SUCCESS\",\"response\":\"AGY_T1:%s\"}}\\n' \"$$prompt\"",
+                "else",
+                "  printf '{\"event\":\"result\",\"result\":{\"conversation_id\":\"%s\",\"status\":\"SUCCESS\",\"response\":\"AGY_T2:%s:%s\"}}\\n' \"$$sid\" \"$$sid\" \"$$prompt\"",
+                "fi",
+            ],
+        )?
+        let agy_prof: HarnessProfile = profile_with_mock(preset_agy(), agy_sh)
+        let agy_t1: TurnOutput = run_cli_turn(agy_prof, dir.path(), .None, "hello", 5_000u64)?
+        assert agy_t1.session_id == "agy-cid-1"
+        assert agy_t1.text == "AGY_T1:hello"
+        let agy_t2: TurnOutput = run_cli_turn(agy_prof, dir.path(), .Some(agy_t1.session_id), "again", 5_000u64)?
+        assert agy_t2.session_id == "agy-cid-1"
+        assert agy_t2.text == "AGY_T2:agy-cid-1:again"
+
+        // 2. claude preset: MUST pass --verbose AND -- before prompt
+        let claude_sh: str = dir.join("mock_claude.sh")?
+        write_lines(
+            claude_sh,
+            [
+                "#!/bin/sh",
+                "has_verbose=0",
+                "has_dd=0",
+                "sid=''",
+                "prev=''",
+                "prompt=''",
+                "for a in \"$$@\"; do",
+                "  if [ \"$$a\" = \"--verbose\" ]; then has_verbose=1; fi",
+                "  if [ \"$$prev\" = \"--resume\" ]; then sid=\"$$a\"; fi",
+                "  if [ \"$$has_dd\" = \"1\" ]; then prompt=\"$$a\"; fi",
+                "  if [ \"$$a\" = \"--\" ]; then has_dd=1; fi",
+                "  prev=\"$$a\"",
+                "done",
+                "if [ \"$$has_verbose\" = \"0\" ] || [ \"$$has_dd\" = \"0\" ]; then printf 'missing verbose or --' >&2; exit 2; fi",
+                "if [ -z \"$$sid\" ]; then",
+                "  printf '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cl-sid-1\"}\\n'",
+                "  printf '{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"CL_T1:%s\"}]},\"session_id\":\"cl-sid-1\"}\\n' \"$$prompt\"",
+                "  printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"stop_reason\":\"end_turn\",\"result\":\"CL_T1:%s\",\"session_id\":\"cl-sid-1\"}\\n' \"$$prompt\"",
+                "else",
+                "  printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"stop_reason\":\"end_turn\",\"result\":\"CL_T2:%s:%s\",\"session_id\":\"%s\"}\\n' \"$$sid\" \"$$prompt\" \"$$sid\"",
+                "fi",
+            ],
+        )?
+        let claude_prof: HarnessProfile = profile_with_mock(preset_claude(), claude_sh)
+        let cl_t1: TurnOutput = run_cli_turn(claude_prof, dir.path(), .None, "ping", 5_000u64)?
+        assert cl_t1.session_id == "cl-sid-1"
+        assert cl_t1.text == "CL_T1:ping"
+        let cl_t2: TurnOutput = run_cli_turn(claude_prof, dir.path(), .Some(cl_t1.session_id), "pong", 5_000u64)?
+        assert cl_t2.session_id == "cl-sid-1"
+        assert cl_t2.text == "CL_T2:cl-sid-1:pong"
+
+        // 3. codex preset: Turn 2 MUST use `exec resume` WITHOUT -s or -C
+        let codex_sh: str = dir.join("mock_codex.sh")?
+        write_lines(
+            codex_sh,
+            [
+                "#!/bin/sh",
+                "if [ \"$$1\" = \"exec\" ] && [ \"$$2\" = \"resume\" ]; then",
+                "  for a in \"$$@\"; do",
+                "    if [ \"$$a\" = \"-s\" ] || [ \"$$a\" = \"-C\" ] || [ \"$$a\" = \"--sandbox\" ]; then printf 'illegal flag on exec resume' >&2; exit 3; fi",
+                "  done",
+                "  sid=\"$$5\"",
+                "  prompt=\"$$6\"",
+                "  printf '{\"type\":\"item.completed\",\"item\":{\"id\":\"i2\",\"type\":\"agent_message\",\"text\":\"CX_T2:%s:%s\"}}\\n' \"$$sid\" \"$$prompt\"",
+                "else",
+                "  prompt=\"$$6\"",
+                "  printf '{\"type\":\"thread.started\",\"thread_id\":\"cx-tid-1\"}\\n'",
+                "  printf '{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"CX_T1:%s\"}}\\n' \"$$prompt\"",
+                "fi",
+            ],
+        )?
+        let codex_prof: HarnessProfile = profile_with_mock(preset_codex(), codex_sh)
+        let cx_t1: TurnOutput = run_cli_turn(codex_prof, dir.path(), .None, "step1", 5_000u64)?
+        assert cx_t1.session_id == "cx-tid-1"
+        assert cx_t1.text == "CX_T1:step1"
+        let cx_t2: TurnOutput = run_cli_turn(codex_prof, dir.path(), .Some(cx_t1.session_id), "step2", 5_000u64)?
+        assert cx_t2.session_id == "cx-tid-1"
+        assert cx_t2.text == "CX_T2:cx-tid-1:step2"
+
+        // 4. omo preset: --mode json --session-dir <dir> and strict message.role == "assistant" filtering
+        let omo_sh: str = dir.join("mock_omo.sh")?
+        write_lines(
+            omo_sh,
+            [
+                "#!/bin/sh",
+                "has_sdir=0",
+                "sid=''",
+                "prev=''",
+                "has_dd=0",
+                "prompt=''",
+                "for a in \"$$@\"; do",
+                "  if [ \"$$prev\" = \"--session-dir\" ]; then has_sdir=1; fi",
+                "  if [ \"$$prev\" = \"--session\" ]; then sid=\"$$a\"; fi",
+                "  if [ \"$$has_dd\" = \"1\" ]; then prompt=\"$$a\"; fi",
+                "  if [ \"$$a\" = \"--\" ]; then has_dd=1; fi",
+                "  prev=\"$$a\"",
+                "done",
+                "if [ \"$$has_sdir\" = \"0\" ]; then exit 4; fi",
+                "if [ -z \"$$sid\" ]; then",
+                "  printf '{\"type\":\"session\",\"id\":\"omo-sid-1\"}\\n'",
+                "  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"content\":[{\"type\":\"text\",\"text\":\"IGNORED_CUSTOM\"}]}}\\n'",
+                "  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"IGNORED_USER\"}]}}\\n'",
+                "  printf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"OMO_T1:%s\"}]}}\\n' \"$$prompt\"",
+                "  printf '{\"type\":\"turn_end\",\"message\":{\"role\":\"custom\",\"content\":[{\"type\":\"text\",\"text\":\"MUST_NOT_OVERRIDE\"}]}}\\n'",
+                "else",
+                "  printf '{\"type\":\"session_lifecycle\",\"sessionId\":\"%s\"}\\n' \"$$sid\"",
+                "  printf '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"OMO_T2:\"}}\\n'",
+                "  printf '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"%s:%s\"}}\\n' \"$$sid\" \"$$prompt\"",
+                "fi",
+            ],
+        )?
+        let omo_base: HarnessProfile = preset_omo()
+        let omo_with_dir: HarnessProfile = HarnessProfile {
+            session_dir: .Some(dir.path()),
+            ..omo_base
+        }
+        let omo_prof: HarnessProfile = profile_with_mock(omo_with_dir, omo_sh)
+        let om_t1: TurnOutput = run_cli_turn(omo_prof, dir.path(), .None, "hi", 5_000u64)?
+        assert om_t1.session_id == "omo-sid-1"
+        assert om_t1.text == "OMO_T1:hi"
+        let om_t2: TurnOutput = run_cli_turn(omo_prof, dir.path(), .Some(om_t1.session_id), "bye", 5_000u64)?
+        assert om_t2.session_id == "omo-sid-1"
+        assert om_t2.text == "OMO_T2:omo-sid-1:bye"
+    }
+}
+
+test "TurnQueue serializes 10 inbound messages in strict FIFO order with 0 overlap" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-q-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let lock_dir: str = dir.join("active.lock")?
+        let trace_file: str = dir.join("order.log")?
+        let cli_sh: str = dir.join("serial_cli.sh")?
+        write_lines(
+            cli_sh,
+            [
+                "#!/bin/sh",
+                "if ! mkdir \"${lock_dir}\" 2>/dev/null; then printf 'OVERLAP_DETECTED' >&2; exit 99; fi",
+                "prompt=\"$$6\"",
+                "printf '%s\\n' \"$$prompt\" >> \"${trace_file}\"",
+                "rmdir \"${lock_dir}\"",
+                "printf '{\"type\":\"thread.started\",\"thread_id\":\"q-tid\"}\\n'",
+                "printf '{\"type\":\"item.completed\",\"item\":{\"id\":\"i\",\"type\":\"agent_message\",\"text\":\"OK:%s\"}}\\n' \"$$prompt\"",
+            ],
+        )?
+
+        let prof: HarnessProfile = profile_with_mock(preset_codex(), cli_sh)
+        let queue: TurnQueue = TurnQueue.new("thread-fifo-1", 16u64)
+
+        for i in 1u64..11u64 {
+            let seq: u64 = queue.enqueue("mid-${i}", "msg-${i}")?
+            assert seq == i
+        }
+        assert queue.pending_len() == 10u64
+
+        // Prove try_start_next refuses overlap while turn 1 is active
+        let first_opt: Option<QueuedTurn> = queue.try_start_next()
+        let first: QueuedTurn = match first_opt {
+            .Some(t) => t,
+            .None => {
+                assert false
+                QueuedTurn { seq: 0u64, message_id: "", prompt: "" }
+            },
+        }
+        assert first.seq == 1u64
+        assert queue.has_active_turn()
+        assert queue.try_start_next().is_none()
+
+        let out1: TurnOutput = run_cli_turn(prof, dir.path(), .None, first.prompt, 5_000u64)?
+        assert out1.text == "OK:msg-1"
+        queue.finish_active(first.seq)?
+
+        // Drain remaining 9 turns strictly serially
+        let rest: Vec<TurnOutput> = queue.drain_all<TurnOutput, HarnessError>({ t =>
+            run_cli_turn(prof, dir.path(), .None, t.prompt, 5_000u64)?
+        })?
+
+        assert rest.len() == 9u64
+        assert queue.pending_len() == 0u64
+        assert !queue.has_active_turn()
+        assert queue.max_concurrent_observed() == 1u64
+        assert queue.completed_count() == 10u64
+
+        let logged: Vec<str> = std.sys.Fs.read_text(trace_file)?.lines()
+        assert logged == ["msg-1", "msg-2", "msg-3", "msg-4", "msg-5", "msg-6", "msg-7", "msg-8", "msg-9", "msg-10"]
+    }
+}
+
+test "template expansion and model flag placement respect CLI gotchas" {
+    let claude_p: HarnessProfile = HarnessProfile {
+        model: .Some("claude-sonnet-5-5"),
+        ..preset_claude()
+    }
+    let cl_argv: Vec<str> = build_cli_argv(claude_p, "/tmp", .None, "--tricky-prompt")?
+    assert cl_argv == ["-p", "--output-format", "stream-json", "--verbose", "--model", "claude-sonnet-5-5", "--", "--tricky-prompt"]
+
+    let codex_p: HarnessProfile = HarnessProfile {
+        model: .Some("gpt-5.4"),
+        sandbox: .Some("read-only"),
+        ..preset_codex()
+    }
+    let cx1: Vec<str> = build_cli_argv(codex_p, "/tmp", .None, "hello")?
+    assert cx1 == ["exec", "-m", "gpt-5.4", "--json", "--skip-git-repo-check", "-s", "read-only", "hello"]
+    let cx2: Vec<str> = build_cli_argv(codex_p, "/tmp", .Some("tid-9"), "follow up")?
+    assert cx2 == ["exec", "resume", "--json", "--skip-git-repo-check", "tid-9", "follow up"]
+
+    let agy_p: HarnessProfile = HarnessProfile {
+        model: .Some("gemini-4-neon"),
+        ..preset_agy()
+    }
+    let ag1: Vec<str> = build_cli_argv(agy_p, "/tmp", .None, "hi")?
+    assert ag1 == ["--output-format", "stream-json", "--model", "gemini-4-neon", "-p", "hi"]
+}

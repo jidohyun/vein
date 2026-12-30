@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-and-build:
+    name: TLA+ Spec, Blood Checks, Tests, Lint, and Release Build
+    runs-on: macos-latest
+    env:
+      BLOOD_VERSION: "0.0.26"
+    steps:
+      - name: Checkout vein
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        shell: bash
+        run: |
+          if ! command -v blood >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          fi
+          echo "${HOME}/.blood/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.blood/bin/blood" --version || blood --version
+
+      - name: Check TLA+ spec and sample trace with tla-blood
+        shell: bash
+        run: |
+          TLA_BIN="${TLA_BLOOD_BIN:-$(command -v tla-blood || true)}"
+          if [ -z "${TLA_BIN}" ]; then
+            echo "tla-blood binary not found on PATH; building from TLA_BLOOD_REPO if configured"
+            if [ -n "${TLA_BLOOD_REPO:-}" ]; then
+              git clone --depth 1 "${TLA_BLOOD_REPO}" /tmp/tla-blood
+              (cd /tmp/tla-blood && blood build --release -o /tmp/tla-blood/tla-blood)
+              TLA_BIN="/tmp/tla-blood/tla-blood"
+            else
+              echo "Error: install tla-blood on PATH or set TLA_BLOOD_BIN / TLA_BLOOD_REPO" >&2
+              exit 1
+            fi
+          fi
+          "${TLA_BIN}" spec/Vein.tla -config spec/Vein.cfg -workers 4
+          "${TLA_BIN}" spec/Vein.tla -config spec/Vein.cfg -trace spec/sample-trace.ndjson
+          echo "TLA_BLOOD_RESOLVED=${TLA_BIN}" >> "${GITHUB_ENV}"
+
+      - name: Blood typecheck
+        run: blood check
+
+      - name: Blood tests
+        run: blood test
+
+      - name: Blood lint
+        run: blood lint
+
+      - name: Blood release build
+        run: blood build --release -o vein vein.main
+
+      - name: Validate example configs and hooks
+        shell: bash
+        run: |
+          ./vein version
+          ./vein config check --config examples/vein.quickstart.toml
+          ./vein config check --config examples/vein.chadori-style.toml
+          ./vein verify-trace --journal spec/sample-trace.ndjson --spec spec/Vein.tla --tla-blood "${TLA_BLOOD_RESOLVED}" --out-dir /tmp/vein-ci-vt
+          chmod +x examples/hooks/verify-done.sh examples/hooks/pre-post.sh examples/hooks/on-permission.sh
+          printf '{"channel_id":"C1","text":"hello world"}' | ./examples/hooks/pre-post.sh
+          printf '{"lane_id":"l1","session_id":"s1","tool_call_id":"t1","tool_name":"read_file","kind":"read","title":"read README","locations":["README.md"],"raw_input_json":"{}","options":[]}' | ./examples/hooks/on-permission.sh

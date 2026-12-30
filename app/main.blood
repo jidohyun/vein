@@ -1,0 +1,472 @@
+namespace vein
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let payload: str = if line.ends_with("\n") { line } else { "${line}\n" }
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(payload))?
+    }
+    if res is .Err(_) {
+        // Broken stdout pipe on CLI output
+    }
+}
+
+priv fn run_init_cmd(
+    format: str,
+    out_path_opt: Option<str>,
+    force: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let content: str = if format == "json" {
+        generate_starter_config_json()
+    } else {
+        generate_starter_config_toml()
+    }
+    let out_path: str = match out_path_opt {
+        .Some(p) => p,
+        .None => if format == "json" { "vein.json" } else { "vein.toml" },
+    }
+    if out_path == "-" {
+        write_stdout_line(content)
+        return 0u8
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(out_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists && !force {
+        std.sys.Stdio.eprintln("vein init: file '${out_path}' already exists (pass --force to overwrite)")
+        return 1u8
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write(out_path, std.bytes.of_str(content))?
+    }
+    match write_res {
+        .Ok(()) => {
+            write_stdout_line("wrote starter config (${format}) to ${out_path}")
+            0u8
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein init: failed to write '${out_path}': ${e}")
+            1u8
+        },
+    }
+}
+
+priv fn run_config_check_cmd(
+    config_path_opt: Option<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(cfg_path) = resolve_config_path(config_path_opt) else {
+        std.sys.Stdio.eprintln("vein config check: no config file found (pass --config <path> or run 'vein init')")
+        return 1u8
+    }
+    let cfg_res: Result<vein_core.VeinConfig, vein_journal.JournalError> = try {
+        vein_journal.load_config_file(cfg_path)?
+    }
+    let cfg: vein_core.VeinConfig = match cfg_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein config check: FAIL (${cfg_path}): ${e}")
+            return 1u8
+        },
+    }
+    let val_res: Result<(), vein_core.ConfigError> = try {
+        vein_core.validate_config(cfg)?
+    }
+    if val_res is .Err(e) {
+        std.sys.Stdio.eprintln("vein config check: FAIL (${cfg_path}): ${e.field}: ${e.message}")
+        return 1u8
+    }
+    let warnings: Vec<str> = check_agy_warnings(cfg)
+    for w in warnings {
+        std.sys.Stdio.eprintln(w)
+    }
+    write_stdout_line("OK: ${cfg_path} (harnesses=${cfg.harnesses.len()}, channels=${cfg.channels.len()}, permissions=${cfg.permissions.len()})")
+    0u8
+}
+
+priv fn run_verify_trace_cmd(
+    journal_path: str,
+    spec_path: str,
+    tla_blood_opt: Option<str>,
+    out_dir_opt: Option<str>,
+    export_only: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // 1. Validate local replay first
+    let replay_res: Result<vein_core.EngineState, vein_journal.JournalError> = try {
+        vein_journal.replay_journal(journal_path)?
+    }
+    if replay_res is .Err(e) {
+        std.sys.Stdio.eprintln("vein verify-trace: journal replay failed: ${e}")
+        return 1u8
+    }
+
+    // 2. Determine export output paths
+    let out_dir: str = match out_dir_opt {
+        .Some(d) => d,
+        .None => {
+            let parent_res: Result<str, std.NotFound> = try {
+                std.path.parent(journal_path)?
+            }
+            match parent_res {
+                .Ok(p) if !p.is_empty() => std.path.join(p, "tla-trace"),
+                _ => "tla-trace",
+            }
+        },
+    }
+    let out_trace: str = std.path.join(out_dir, "trace.ndjson")
+    let out_cfg: str = std.path.join(out_dir, "trace.cfg")
+
+    let export_res: Result<vein_journal.ExportSummary, vein_journal.JournalError> = try {
+        vein_journal.export_tla_trace(journal_path, out_trace, out_cfg)?
+    }
+    let summary: vein_journal.ExportSummary = match export_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein verify-trace: export_tla_trace failed: ${e}")
+            return 1u8
+        },
+    }
+
+    if export_only {
+        write_stdout_line("EXPORTED: steps=${summary.steps} lanes=${summary.lanes.len()} max_queue=${summary.max_queue} trace=${out_trace} cfg=${out_cfg}")
+        return 0u8
+    }
+
+    let tla_bin: str = match tla_blood_opt {
+        .Some(p) => p,
+        .None => {
+            let env_bin: str = std.sys.Env.var("VEIN_TLA_BLOOD") ?? ""
+            if !env_bin.is_empty() { env_bin } else { "tla-blood" }
+        },
+    }
+
+    let cmd: std.sys.Command = std.sys.command(tla_bin)
+    std.sys.arg(mut cmd, spec_path)
+    std.sys.arg(mut cmd, "-config")
+    std.sys.arg(mut cmd, out_cfg)
+    std.sys.arg(mut cmd, "-trace")
+    std.sys.arg(mut cmd, out_trace)
+
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try {
+        std.sys.Process.run_status(cmd)?
+    }
+    match run_res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein verify-trace: failed to execute '${tla_bin}': ${e} (exported trace=${out_trace}, cfg=${out_cfg})")
+            1u8
+        },
+        .Ok(out) => {
+            match out.status {
+                std.sys.Exit.Code { code: 0u8 } => {
+                    write_stdout_line("VERIFIED: steps=${summary.steps} lanes=${summary.lanes.len()} max_queue=${summary.max_queue} spec=${spec_path}")
+                    if !out.stdout.trim().is_empty() {
+                        write_stdout_line(out.stdout.trim())
+                    }
+                    0u8
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("vein verify-trace: tla-blood rejected trace (${out_trace})")
+                    if !out.stdout.trim().is_empty() {
+                        std.sys.Stdio.eprintln(out.stdout.trim())
+                    }
+                    if !out.stderr.trim().is_empty() {
+                        std.sys.Stdio.eprintln(out.stderr.trim())
+                    }
+                    1u8
+                },
+            }
+        },
+    }
+}
+
+priv fn run_ipc_cli_call(
+    socket_opt: Option<str>,
+    config_opt: Option<str>,
+    req: vein_ipc.IpcRequest,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Stdio } {
+    let sock: str = resolve_socket_path(socket_opt, config_opt)
+    let client = vein_ipc.IpcClient.new(sock)
+    let resp_res: Result<vein_ipc.IpcResponse, vein_ipc.IpcError> = try {
+        client.call(req)?
+    }
+    match resp_res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein: ipc error (${sock}): ${e.describe()}")
+            1u8
+        },
+        .Ok(resp) => {
+            if resp.ok {
+                let body: str = if resp.result_json.is_empty() { "{}" } else { resp.result_json }
+                write_stdout_line(body)
+                0u8
+            } else {
+                std.sys.Stdio.eprintln(resp.error_payload_json())
+                1u8
+            }
+        },
+    }
+}
+
+priv fn run_daemon_cmd(
+    config_opt: Option<str>,
+    socket_opt: Option<str>,
+    dry_run: bool,
+    once: bool,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    http.HostLookup,
+    http.Client,
+    std.tasks.Tasks,
+} {
+    let cfg: vein_core.VeinConfig = match config_opt {
+        .Some(explicit_path) => {
+            let loaded: Result<vein_core.VeinConfig, vein_journal.JournalError> = try {
+                vein_journal.load_config_file(explicit_path)?
+            }
+            match loaded {
+                .Ok(c) => c,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vein daemon: failed to load config '${explicit_path}': ${e}")
+                    return 1u8
+                },
+            }
+        },
+        .None => {
+            match resolve_config_path(.None) {
+                .Some(found_path) => {
+                    let loaded: Result<vein_core.VeinConfig, vein_journal.JournalError> = try {
+                        vein_journal.load_config_file(found_path)?
+                    }
+                    match loaded {
+                        .Ok(c) => c,
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("vein daemon: failed to load config '${found_path}': ${e}")
+                            return 1u8
+                        },
+                    }
+                },
+                .None => vein_core.VeinConfig {},
+            }
+        },
+    }
+
+    let sock: str = match socket_opt {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => {
+            let env_s: str = std.sys.Env.var("VEIN_SOCKET") ?? ""
+            if !env_s.is_empty() { env_s } else { cfg.socket_path.clone() }
+        },
+    }
+
+    for w in check_agy_warnings(cfg) {
+        std.sys.Stdio.eprintln(w)
+    }
+
+    let max_reqs: u64 = if once { 1u64 } else { 0u64 }
+    let run_res: Result<(), DaemonError> = try {
+        run_daemon_server(cfg, sock, dry_run, max_reqs)?
+    }
+    match run_res {
+        .Ok(()) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein daemon: ${e.describe()}")
+            1u8
+        },
+    }
+}
+
+priv fn dispatch_cli_command(move cmd: CliCommand) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    http.HostLookup,
+    http.Client,
+    std.tasks.Tasks,
+} {
+    match move cmd {
+        .Version => {
+            write_stdout_line("vein ${VEIN_VERSION}")
+            0u8
+        },
+        .Help => {
+            write_stdout_line(usage_text())
+            0u8
+        },
+        .Init { format, out_path, force } => run_init_cmd(format, out_path, force),
+        .ConfigCheck { config_path } => run_config_check_cmd(config_path),
+        .VerifyTrace { journal_path, spec_path, tla_blood_path, out_dir, export_only } => {
+            run_verify_trace_cmd(journal_path, spec_path, tla_blood_path, out_dir, export_only)
+        },
+        .Daemon { config_path, socket_path, dry_run, once } => {
+            run_daemon_cmd(config_path, socket_path, dry_run, once)
+        },
+        .Mcp { config_path, socket_path } => {
+            // ZERO stdout logging: stdout carries MCP JSON-RPC frames exclusively.
+            let sock: str = resolve_socket_path(socket_path, config_path)
+            let mcp_res: Result<(), vein_ipc.IpcError> = try {
+                let _ = vein_ipc.run_mcp_stdio(sock)?
+                ()
+            }
+            match mcp_res {
+                .Ok(()) => 0u8,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("vein mcp: ${e.describe()}")
+                    1u8
+                },
+            }
+        },
+        .Health { config_path, socket_path } => {
+            run_ipc_cli_call(socket_path, config_path, vein_ipc.IpcRequest.DaemonHealth(vein_ipc.DaemonHealthArgs {}))
+        },
+        .LaneLaunch {
+            config_path,
+            socket_path,
+            lane_id,
+            harness,
+            cwd,
+            thread_id,
+            channel_id,
+            brief,
+            model,
+            thought_level,
+            mode,
+            permission_profile,
+        } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LaneLaunch(vein_ipc.LaneLaunchArgs {
+                    lane_id,
+                    harness,
+                    cwd,
+                    thread_id,
+                    channel_id,
+                    brief,
+                    model,
+                    thought_level,
+                    mode,
+                    permission_profile,
+                }),
+            )
+        },
+        .LaneSend { config_path, socket_path, lane_id, text } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LaneSend(vein_ipc.LaneSendArgs { lane_id, text }),
+            )
+        },
+        .LaneStatus { config_path, socket_path, lane_id } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LaneStatus(vein_ipc.LaneStatusArgs { lane_id }),
+            )
+        },
+        .LanePause { config_path, socket_path, lane_id, reason } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LanePause(vein_ipc.LanePauseArgs { lane_id, reason }),
+            )
+        },
+        .LaneResume { config_path, socket_path, lane_id, reason } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LaneResume(vein_ipc.LaneResumeArgs { lane_id, reason }),
+            )
+        },
+        .LaneTakeover { config_path, socket_path, lane_id, reason } => {
+            let encoded_reason: str = "${TAKEOVER_REASON_PREFIX}${reason}"
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LanePause(vein_ipc.LanePauseArgs {
+                    lane_id,
+                    reason: encoded_reason,
+                }),
+            )
+        },
+        .LaneClaimDone { config_path, socket_path, lane_id, evidence } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LaneClaimDone(vein_ipc.LaneClaimDoneArgs { lane_id, evidence }),
+            )
+        },
+        .LaneObjectDone { config_path, socket_path, lane_id, reason } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LaneObjectDone(vein_ipc.LaneObjectDoneArgs { lane_id, reason }),
+            )
+        },
+        .LaneClose { config_path, socket_path, lane_id, note } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.LaneClose(vein_ipc.LaneCloseArgs { lane_id, note }),
+            )
+        },
+        .Reply { config_path, socket_path, channel_id, thread_id, text, lane_id } => {
+            run_ipc_cli_call(
+                socket_path,
+                config_path,
+                vein_ipc.IpcRequest.MessengerReply(vein_ipc.MessengerReplyArgs {
+                    channel_id,
+                    thread_id,
+                    text,
+                    lane_id,
+                }),
+            )
+        },
+    }
+}
+
+/// Entrypoint for the `vein` binary.
+/// Installs process-wide SIGPIPE protection ONCE at startup before any I/O or worker threads.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let sigpipe_res: Result<std.sys.SigpipeGuard, std.os.Errno> = try {
+            std.sys.ignore_sigpipe_scoped()?
+        }
+        let argv: Vec<str> = collect_process_args()
+        let parsed: Result<CliCommand, CliError> = try {
+            parse_cli_args(argv)?
+        }
+        let exit_code: u8 = match move parsed {
+            .Ok(cmd) => dispatch_cli_command(move cmd),
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vein: ${err.describe()}")
+                1u8
+            },
+        }
+        match move sigpipe_res {
+            .Ok(guard) => std.sys.SigpipeGuard.restore(move guard),
+            .Err(_) => (),
+        }
+        exit_code
+    }
+}

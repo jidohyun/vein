@@ -1,0 +1,296 @@
+namespace vein_journal
+
+/// Error returned by journal, snapshot, trace export, or config loading operations.
+@derive(Eq, Show)
+pub enum JournalError {
+    Io { message: str },
+    Decode { message: str },
+    Transition { message: str },
+    Invariant { message: str },
+    Config { message: str },
+    EmptyJournal { path: str },
+}
+
+/// Parsed single line from `journal.ndjson` containing metadata and the 10 TLA+ variables.
+@derive(Eq, Show)
+pub struct JournalEntry {
+    pub seq: u64,
+    pub ts: u64,
+    pub action: str,
+    pub lane: Option<str>,
+    pub daemon_state: vein_core.DaemonState,
+    pub lead_active_turn: u64,
+    pub lead_queue: u64,
+    pub lane_state: Map<str, vein_core.LaneState>,
+    pub lane_active_turn: Map<str, u64>,
+    pub lane_queue: Map<str, u64>,
+    pub lane_perm: Map<str, vein_core.PermState>,
+    pub lane_exec: Map<str, bool>,
+    pub lane_verified: Map<str, bool>,
+    pub lane_close_auth: Map<str, vein_core.CloseAuth>,
+}
+
+/// Deterministic serializable lane entry inside a daemon state snapshot.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotLane {
+    pub lane_id: str,
+    pub record: vein_core.LaneRecord,
+}
+
+/// Atomic JSON snapshot preserving full `EngineState` including runtime lane metadata.
+@derive(Eq, Show, std.Json)
+pub struct EngineSnapshot {
+    pub daemon_state: vein_core.DaemonState,
+    pub lead_active_turn: u64,
+    pub lead_queue: u64,
+    pub max_queue: u64,
+    pub seq: u64,
+    pub lanes: Vec<SnapshotLane>,
+}
+
+/// Summary returned by `export_tla_trace`.
+@derive(Eq, Show)
+pub struct ExportSummary {
+    pub steps: u64,
+    pub lanes: Vec<str>,
+    pub max_queue: u64,
+}
+
+/// Append-only writer for `journal.ndjson`.
+@derive(Eq, Show)
+pub struct JournalWriter {
+    pub path: str,
+}
+
+pub fn clock_now_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        return 0u64
+    }
+    (ts.ns / 1_000_000i64).to_u64()
+}
+
+priv fn io_err(context: str, err: std.sys.IoError) -> JournalError {
+    JournalError.Io {
+        message: "${context}: ${err}",
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { JournalError } {
+    let parent_res: Result<str, std.NotFound> = try {
+        std.path.parent(path)?
+    }
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() && parent != "." && parent != "/" {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail io_err("make_dir_all(${parent})", e)
+            }
+        }
+    }
+}
+
+/// Open (or prepare) an append-only `journal.ndjson` writer at `path`.
+pub fn JournalWriter.open(path: str) -> JournalWriter needs { std.sys.Fs } fails { JournalError } {
+    if path.trim().is_empty() {
+        fail JournalError.Io { message: "journal path must not be empty" }
+    }
+    ensure_parent_dir(path)?
+    JournalWriter { path: path.clone() }
+}
+
+/// Durably append one single-line NDJSON record to `path` with `O_APPEND` and `Ordered` fsync.
+pub fn append_line_durable(path: str, line: str) needs { std.sys.Fs } fails { JournalError } {
+    ensure_parent_dir(path)?
+    let payload = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    payload.push_str(line)
+    payload.push_byte(10u8)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch {
+        e => fail io_err("open(${path})", e)
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, payload.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        ()
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        ()
+    }
+    match write_res {
+        .Ok(()) => match close_res {
+            .Ok(()) => (),
+            .Err(ce) => fail io_err("close(${path})", ce),
+        },
+        .Err(we) => fail io_err("write/sync(${path})", we),
+    }
+}
+
+/// Append the initial `Init` state line (step 1) to the journal.
+pub fn JournalWriter.append_init(
+    w: JournalWriter,
+    state: vein_core.EngineState,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { JournalError } {
+    let line = vein_core.encode_trace_line(state, "Init", .None, ts_ms)
+    append_line_durable(w.path, line)?
+}
+
+/// Append a state snapshot line after an action with an explicit timestamp.
+pub fn JournalWriter.append_state(
+    w: JournalWriter,
+    state: vein_core.EngineState,
+    action_name: str,
+    lane_opt: Option<str>,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { JournalError } {
+    let line = vein_core.encode_trace_line(state, action_name, lane_opt, ts_ms)
+    append_line_durable(w.path, line)?
+}
+
+/// Append a state snapshot line for a typed `vein_core.Action` using the wall clock.
+pub fn JournalWriter.append_action_now(
+    w: JournalWriter,
+    state: vein_core.EngineState,
+    action: vein_core.Action,
+) needs { std.sys.Fs, std.sys.Clock } fails { JournalError } {
+    let ts_ms = clock_now_ms()
+    let line = vein_core.encode_trace_line(state, action.name(), action.lane_id(), ts_ms)
+    append_line_durable(w.path, line)?
+}
+
+/// Append a TLA+ stuttering step (`"Stutter"`) without changing TLA+ state variables.
+pub fn JournalWriter.append_stutter(
+    w: JournalWriter,
+    state: vein_core.EngineState,
+    ts_ms: u64,
+) needs { std.sys.Fs } fails { JournalError } {
+    let line = vein_core.encode_trace_line(state, "Stutter", .None, ts_ms)
+    append_line_durable(w.path, line)?
+}
+
+/// Read all non-empty trimmed lines from a `journal.ndjson` file.
+pub fn read_journal_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { JournalError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail JournalError.Decode { message: "journal file ${path} is not valid UTF-8" },
+        e => fail io_err("read_text(${path})", e),
+    }
+    let out: Vec<str> = []
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Atomically persist full `EngineState` (including runtime metadata) via sibling temp file, fsync, and rename.
+pub fn save_snapshot_atomic(
+    path: str,
+    state: vein_core.EngineState,
+) needs { std.sys.Fs, std.sys.Clock } fails { JournalError } {
+    if path.trim().is_empty() {
+        fail JournalError.Io { message: "snapshot path must not be empty" }
+    }
+    ensure_parent_dir(path)?
+
+    let ids = state.sorted_lane_ids()
+    let lanes: Vec<SnapshotLane> = Vec.with_capacity(ids.len())
+    for lane_id in ids {
+        if state.lanes.lookup(lane_id) is .Some(record) {
+            lanes.push(SnapshotLane {
+                lane_id: lane_id.clone(),
+                record: move record,
+            })
+        }
+    }
+
+    let snap = EngineSnapshot {
+        daemon_state: state.daemon_state,
+        lead_active_turn: state.lead_active_turn,
+        lead_queue: state.lead_queue,
+        max_queue: state.max_queue,
+        seq: state.seq,
+        lanes: move lanes,
+    }
+    let encoded = std.json.encode(snap)
+    let bytes = std.bytes.Bytes.with_capacity(encoded.len() + 1u64)
+    bytes.push_str(encoded)
+    bytes.push_byte(10u8)
+
+    let nonce = std.sys.Clock.now()
+    let tmp_path = "${path}.tmp.${nonce}"
+    let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate) catch {
+        e => fail io_err("open(${tmp_path})", e)
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        ()
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        ()
+    }
+    match write_res {
+        .Ok(()) => {
+            if close_res is .Err(ce) {
+                let cleanup_note = try {
+                    std.sys.Fs.remove(tmp_path)?
+                    ""
+                } catch {
+                    re => " (cleanup remove failed: ${re})"
+                }
+                fail JournalError.Io { message: "close(${tmp_path}): ${ce}${cleanup_note}" }
+            }
+        },
+        .Err(we) => {
+            let cleanup_note = try {
+                std.sys.Fs.remove(tmp_path)?
+                ""
+            } catch {
+                re => " (cleanup remove failed: ${re})"
+            }
+            fail JournalError.Io { message: "write/sync(${tmp_path}): ${we}${cleanup_note}" }
+        },
+    }
+
+    std.sys.Fs.rename(tmp_path, path) catch {
+        e => {
+            let cleanup_note = try {
+                std.sys.Fs.remove(tmp_path)?
+                ""
+            } catch {
+                re => " (cleanup remove failed: ${re})"
+            }
+            fail JournalError.Io { message: "rename(${tmp_path} -> ${path}): ${e}${cleanup_note}" }
+        }
+    }
+}
+
+/// Load a JSON snapshot from `path` and verify all 6 `spec/Vein.tla` invariants.
+pub fn load_snapshot(path: str) -> vein_core.EngineState needs { std.sys.Fs } fails { JournalError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail JournalError.Decode { message: "snapshot ${path} is not valid UTF-8" },
+        e => fail io_err("read_text(${path})", e),
+    }
+    let snap = std.json.decode<EngineSnapshot>(raw) catch {
+        e => fail JournalError.Decode { message: "snapshot decode error: ${e}" }
+    }
+    let lanes: Map<str, vein_core.LaneRecord> = Map.new()
+    for item in move snap.lanes {
+        lanes.insert(move item.lane_id, move item.record)
+    }
+    let state = vein_core.EngineState {
+        daemon_state: snap.daemon_state,
+        lead_active_turn: snap.lead_active_turn,
+        lead_queue: snap.lead_queue,
+        max_queue: snap.max_queue,
+        lanes: move lanes,
+        seq: snap.seq,
+    }
+    vein_core.check_invariants(state) catch {
+        inv => fail JournalError.Invariant { message: "${inv.invariant}: ${inv.message}" }
+    }
+    state
+}

@@ -1,0 +1,125 @@
+# vein chadori-style multi-harness configuration
+# Slack Socket Mode + agy Lead + agy/claude/codex/omo Workers + 3 deterministic hooks
+# Validate with: ./vein config check --config examples/vein.chadori-style.toml
+
+socket_path = "/tmp/vein-chadori.sock"
+data_dir = ".vein-chadori"
+max_queue = 16
+idle_timeout_secs = 240
+objection_window_secs = 300
+
+[lead]
+harness = "agy-lead"
+cwd = "."
+model = "gemini-4-carbon"
+thought_level = "high"
+mode = "default"
+permission_profile = "read_only"
+
+[[harnesses]]
+name = "agy-lead"
+kind = "acp"
+preset = "agy"
+model = "gemini-4-carbon"
+thought_level = "high"
+mode = "default"
+idle_timeout_secs = 300
+env_strip = ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"]
+
+[[harnesses]]
+name = "agy-worker"
+kind = "acp"
+preset = "agy"
+model = "gemini-4-neon"
+thought_level = "high"
+mode = "default"
+idle_timeout_secs = 180
+env_strip = ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"]
+
+[[harnesses]]
+name = "claude-worker"
+kind = "cli_ndjson"
+preset = "claude"
+idle_timeout_secs = 180
+
+[[harnesses]]
+name = "codex-worker"
+kind = "cli_ndjson"
+preset = "codex"
+idle_timeout_secs = 180
+
+[[harnesses]]
+name = "omo-worker"
+kind = "cli_ndjson"
+preset = "omo"
+session_dir = ".vein-chadori/omo-sessions"
+idle_timeout_secs = 180
+
+[[channels]]
+name = "ops-slack"
+platform = "slack"
+enabled = true
+bot_token_env = "SLACK_BOT_TOKEN"
+app_token_env = "SLACK_APP_TOKEN"
+bot_user_id = ""
+allowed_channels = []
+
+[[permissions]]
+profile = "read_only"
+role = "lead"
+default_decision = "deny"
+allow_tools = [
+  "read_file",
+  "list_dir",
+  "grep_search",
+  "find_by_name",
+  "lane_launch",
+  "lane_send",
+  "lane_status",
+  "lane_pause",
+  "lane_resume",
+  "lane_object_done",
+  "lane_close",
+  "messenger_reply",
+]
+deny_tools = ["write_file", "edit_file", "run_command"]
+ask_tools = []
+
+[[permissions]]
+profile = "workspace_write"
+role = "worker"
+default_decision = "ask"
+allow_tools = [
+  "read_file",
+  "list_dir",
+  "grep_search",
+  "find_by_name",
+  "write_file",
+  "edit_file",
+  "lane_claim_done",
+]
+deny_tools = []
+ask_tools = ["run_command"]
+
+[[permissions]]
+profile = "ask_owner"
+role = "worker"
+default_decision = "ask"
+allow_tools = ["read_file", "list_dir", "grep_search", "find_by_name"]
+deny_tools = []
+ask_tools = ["write_file", "edit_file", "run_command"]
+
+[hooks.verify_done]
+command = "./examples/hooks/verify-done.sh"
+args = []
+timeout_ms = 30000
+
+[hooks.pre_post]
+command = "./examples/hooks/pre-post.sh"
+args = []
+timeout_ms = 5000
+
+[hooks.on_permission]
+command = "./examples/hooks/on-permission.sh"
+args = []
+timeout_ms = 5000

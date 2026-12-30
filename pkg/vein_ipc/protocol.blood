@@ -1,0 +1,245 @@
+namespace vein_ipc
+
+/// Maximum size of a single NDJSON IPC frame (4 MiB).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 4_194_304u64
+
+/// Transport, framing, authentication, and codec errors for vein IPC and MCP.
+pub enum IpcError {
+    Io { kind: std.sys.IoKind, message: str },
+    Codec { message: str },
+    UnauthorizedPeer { peer_uid: u32, expected_uid: u32 },
+    FrameTooLarge { max_bytes: u64 },
+    EmptyRequest,
+    EmptyResponse,
+    InvalidPath { message: str },
+    Mcp { message: str },
+}
+
+/// Returns a concise human-readable description of an `IpcError`.
+pub fn IpcError.describe(err: IpcError) -> str {
+    match err {
+        .Io { kind, message } => "ipc io error (${kind.message()}): $message",
+        .Codec { message } => "ipc codec error: $message",
+        .UnauthorizedPeer { peer_uid, expected_uid } => "unauthorized unix peer uid=$peer_uid (expected $expected_uid)",
+        .FrameTooLarge { max_bytes } => "ipc frame exceeds limit of $max_bytes bytes",
+        .EmptyRequest => "ipc request line was empty",
+        .EmptyResponse => "ipc response line was empty",
+        .InvalidPath { message } => "invalid ipc socket path: $message",
+        .Mcp { message } => "mcp error: $message",
+    }
+}
+
+/// Arguments for `lane_launch`.
+@derive(std.Json)
+pub struct LaneLaunchArgs {
+    pub lane_id: str,
+    pub harness: str,
+    pub cwd: str,
+    pub thread_id: str = "",
+    pub channel_id: str = "",
+    pub brief: str = "",
+    pub model: str = "",
+    pub thought_level: str = "",
+    pub mode: str = "",
+    pub permission_profile: str = "",
+}
+
+/// Arguments for `lane_send`.
+@derive(std.Json)
+pub struct LaneSendArgs {
+    pub lane_id: str,
+    pub text: str,
+}
+
+/// Arguments for `lane_status`.
+/// Omitting `lane_id` or passing an empty string queries all lanes plus lead summary.
+@derive(std.Json)
+pub struct LaneStatusArgs {
+    pub lane_id: Option<str> = .None,
+}
+
+/// Returns `.None` when querying all lanes (omitted or empty string), otherwise `.Some(id)`.
+pub fn LaneStatusArgs.target_lane(args: LaneStatusArgs) -> Option<str> {
+    match args.lane_id {
+        .Some(id) => {
+            if id.is_empty() {
+                .None
+            } else {
+                .Some(id.clone())
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Arguments for `lane_pause`.
+@derive(std.Json)
+pub struct LanePauseArgs {
+    pub lane_id: str,
+    pub reason: str = "",
+}
+
+/// Arguments for `lane_resume`.
+@derive(std.Json)
+pub struct LaneResumeArgs {
+    pub lane_id: str,
+    pub reason: str = "",
+}
+
+/// Arguments for `lane_claim_done`.
+@derive(std.Json)
+pub struct LaneClaimDoneArgs {
+    pub lane_id: str,
+    pub evidence: str,
+}
+
+/// Arguments for `lane_object_done`.
+@derive(std.Json)
+pub struct LaneObjectDoneArgs {
+    pub lane_id: str,
+    pub reason: str,
+}
+
+/// Arguments for `lane_close`.
+/// Dispatches `ApproveClose` only; `ObjectionTimeoutClose` is strictly daemon-internal.
+@derive(std.Json)
+pub struct LaneCloseArgs {
+    pub lane_id: str,
+    pub note: str = "",
+}
+
+/// Arguments for `messenger_reply`.
+@derive(std.Json)
+pub struct MessengerReplyArgs {
+    pub channel_id: str,
+    pub thread_id: str = "",
+    pub text: str,
+    pub lane_id: str = "",
+}
+
+/// Arguments for `daemon_health`.
+@derive(Copy, std.Json)
+pub struct DaemonHealthArgs {}
+
+/// Structured response payload for `daemon_health`.
+@derive(std.Json)
+pub struct DaemonHealthResult {
+    pub status: str,
+    pub uptime_secs: u64,
+    pub active_lanes: u64,
+    pub lead_state: str,
+}
+
+/// Typed IPC request union covering all 9 control-plane tools plus `daemon_health`.
+@derive(std.Json)
+pub enum IpcRequest {
+    LaneLaunch(LaneLaunchArgs),
+    LaneSend(LaneSendArgs),
+    LaneStatus(LaneStatusArgs),
+    LanePause(LanePauseArgs),
+    LaneResume(LaneResumeArgs),
+    LaneClaimDone(LaneClaimDoneArgs),
+    LaneObjectDone(LaneObjectDoneArgs),
+    LaneClose(LaneCloseArgs),
+    MessengerReply(MessengerReplyArgs),
+    DaemonHealth(DaemonHealthArgs),
+}
+
+/// Returns the canonical snake_case operation name for an `IpcRequest`.
+pub fn IpcRequest.op_name(req: IpcRequest) -> str {
+    match req {
+        .LaneLaunch(_) => "lane_launch",
+        .LaneSend(_) => "lane_send",
+        .LaneStatus(_) => "lane_status",
+        .LanePause(_) => "lane_pause",
+        .LaneResume(_) => "lane_resume",
+        .LaneClaimDone(_) => "lane_claim_done",
+        .LaneObjectDone(_) => "lane_object_done",
+        .LaneClose(_) => "lane_close",
+        .MessengerReply(_) => "messenger_reply",
+        .DaemonHealth(_) => "daemon_health",
+    }
+}
+
+/// Structured error body serialized into MCP `isError: true` text responses.
+@derive(std.Json)
+pub struct IpcErrorPayload {
+    pub error_code: str,
+    pub error_message: str,
+}
+
+/// Structured IPC response envelope returned by the daemon for every request.
+@derive(std.Json)
+pub struct IpcResponse {
+    pub ok: bool,
+    pub result_json: str = "",
+    pub error_code: str = "",
+    pub error_message: str = "",
+}
+
+/// Builds a successful `IpcResponse` carrying a pre-encoded JSON result string.
+pub fn IpcResponse.ok_json(move result_json: str) -> IpcResponse {
+    IpcResponse {
+        ok: true,
+        result_json: move result_json,
+        error_code: "",
+        error_message: "",
+    }
+}
+
+/// Builds a successful `IpcResponse` by JSON-encoding a typed payload.
+pub fn IpcResponse.ok_typed<T: std.Json>(value: T) -> IpcResponse {
+    IpcResponse.ok_json(std.json.encode(value))
+}
+
+/// Builds a domain/protocol failure `IpcResponse`.
+pub fn IpcResponse.err(move error_code: str, move error_message: str) -> IpcResponse {
+    IpcResponse {
+        ok: false,
+        result_json: "",
+        error_code: move error_code,
+        error_message: move error_message,
+    }
+}
+
+/// Formats an error response as compact JSON for MCP tool error text and CLI stderr.
+pub fn IpcResponse.error_payload_json(resp: IpcResponse) -> str {
+    let code = if resp.error_code.is_empty() { "ipc_error" } else { resp.error_code.clone() }
+    let msg = if resp.error_message.is_empty() { "request rejected" } else { resp.error_message.clone() }
+    std.json.encode(IpcErrorPayload {
+        error_code: move code,
+        error_message: move msg,
+    })
+}
+
+/// Encodes an `IpcRequest` as a single newline-terminated NDJSON line.
+pub fn encode_request_line(req: IpcRequest) -> str {
+    "${std.json.encode(req)}\n"
+}
+
+/// Decodes a single NDJSON `IpcRequest` line.
+pub fn decode_request_line(line: str) -> IpcRequest fails { IpcError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail IpcError.EmptyRequest
+    }
+    std.json.decode<IpcRequest>(trimmed) catch {
+        e => fail IpcError.Codec { message: "failed to decode IpcRequest: ${e.format()}" }
+    }
+}
+
+/// Encodes an `IpcResponse` as a single newline-terminated NDJSON line.
+pub fn encode_response_line(resp: IpcResponse) -> str {
+    "${std.json.encode(resp)}\n"
+}
+
+/// Decodes a single NDJSON `IpcResponse` line.
+pub fn decode_response_line(line: str) -> IpcResponse fails { IpcError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail IpcError.EmptyResponse
+    }
+    std.json.decode<IpcResponse>(trimmed) catch {
+        e => fail IpcError.Codec { message: "failed to decode IpcResponse: ${e.format()}" }
+    }
+}

@@ -1,0 +1,924 @@
+namespace vein
+
+/// Semantic version reported by `vein version`.
+pub const VEIN_VERSION: str = "0.1.0"
+
+/// Default Unix domain socket path when neither CLI, env, nor config specifies one.
+pub const DEFAULT_SOCKET_PATH: str = "/tmp/vein.sock"
+
+/// Internal reason prefix encoded into `LanePauseArgs.reason` by `vein lane takeover`
+/// so takeover flows cleanly over the 10-variant `vein_ipc.IpcRequest` protocol.
+pub const TAKEOVER_REASON_PREFIX: str = "__vein_takeover__:"
+
+/// Error raised when parsing CLI arguments fails.
+@derive(std.Eq, std.Show)
+pub enum CliError {
+    Usage { message: str },
+    MissingFlag { flag: str, command: str },
+    UnknownCommand { name: str },
+    UnknownFlag { flag: str },
+    InvalidValue { flag: str, message: str },
+}
+
+/// Formats a `CliError` into a human-readable diagnostic line.
+pub fn CliError.describe(err: CliError) -> str {
+    match err {
+        .Usage { message } => message.clone(),
+        .MissingFlag { flag, command } => "missing required flag '${flag}' for '${command}'",
+        .UnknownCommand { name } => "unknown command '${name}' (run 'vein help' for usage)",
+        .UnknownFlag { flag } => "unknown flag '${flag}' (run 'vein help' for usage)",
+        .InvalidValue { flag, message } => "invalid value for '${flag}': ${message}",
+    }
+}
+
+/// Parsed top-level CLI command for the `vein` binary.
+@derive(std.Eq, std.Show)
+pub enum CliCommand {
+    Version,
+    Help,
+    Init {
+        format: str,
+        out_path: Option<str>,
+        force: bool,
+    },
+    ConfigCheck {
+        config_path: Option<str>,
+    },
+    VerifyTrace {
+        journal_path: str,
+        spec_path: str,
+        tla_blood_path: Option<str>,
+        out_dir: Option<str>,
+        export_only: bool,
+    },
+    Daemon {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        dry_run: bool,
+        once: bool,
+    },
+    Mcp {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+    },
+    Health {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+    },
+    LaneLaunch {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        harness: str,
+        cwd: str,
+        thread_id: str,
+        channel_id: str,
+        brief: str,
+        model: str,
+        thought_level: str,
+        mode: str,
+        permission_profile: str,
+    },
+    LaneSend {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        text: str,
+    },
+    LaneStatus {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: Option<str>,
+    },
+    LanePause {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        reason: str,
+    },
+    LaneResume {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        reason: str,
+    },
+    LaneTakeover {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        reason: str,
+    },
+    LaneClaimDone {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        evidence: str,
+    },
+    LaneObjectDone {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        reason: str,
+    },
+    LaneClose {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        lane_id: str,
+        note: str,
+    },
+    Reply {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        channel_id: str,
+        thread_id: str,
+        text: str,
+        lane_id: str,
+    },
+}
+
+/// Collects 0-indexed CLI arguments (excluding argv[0]) from `std.sys.Env`.
+pub fn collect_process_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let idx: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(idx) {
+            .Some(a) => {
+                out.push(a)
+                idx = idx + 1u64
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Splits `--flag=value` into `(flag, Some(value))` or leaves `--flag` as `(arg, None)`.
+priv fn split_eq_flag(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("-") {
+        return (arg.clone(), .None)
+    }
+    let bytes: [u8] = std.bytes.of_str(arg)
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 61u8 {
+            let k: str = std.text.from_utf8_lossy(bytes[0u64..i])
+            let v: str = std.text.from_utf8_lossy(bytes[(i + 1u64)..bytes.len()])
+            return (k, .Some(v))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn take_flag_value(
+    args: [str],
+    mut idx: u64,
+    flag: str,
+    inline_val: Option<str>,
+) -> str fails { CliError } {
+    match inline_val {
+        .Some(v) => v.clone(),
+        .None => {
+            if idx + 1u64 >= args.len() {
+                fail CliError.InvalidValue {
+                    flag: flag.clone(),
+                    message: "expected a value after flag",
+                }
+            }
+            idx = idx + 1u64
+            args[idx].clone()
+        },
+    }
+}
+
+priv fn require_non_empty_flag(val: str, flag: str, command: str) -> str fails { CliError } {
+    if val.trim().is_empty() {
+        fail CliError.MissingFlag {
+            flag: flag.clone(),
+            command: command.clone(),
+        }
+    }
+    val.clone()
+}
+
+priv fn parse_init(args: [str]) -> CliCommand fails { CliError } {
+    let format: str = "toml"
+    let out_path: Option<str> = .None
+    let force: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--format" || flag == "-f" {
+            let v = take_flag_value(args, mut i, flag, inline_val)?
+            if v != "toml" && v != "json" {
+                fail CliError.InvalidValue {
+                    flag: "--format",
+                    message: "must be 'toml' or 'json'",
+                }
+            }
+            format = v
+        } else if flag == "--out" || flag == "-o" {
+            out_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--force" {
+            force = true
+        } else if flag == "--help" || flag == "-h" {
+            return CliCommand.Help
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+    CliCommand.Init { format, out_path, force }
+}
+
+priv fn parse_config(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() < 2u64 {
+        fail CliError.Usage { message: "usage: vein config check [--config <path>]" }
+    }
+    if args[1u64] == "--help" || args[1u64] == "-h" || args[1u64] == "help" {
+        return CliCommand.Help
+    }
+    if args[1u64] != "check" {
+        fail CliError.UnknownCommand { name: "config ${args[1u64]}" }
+    }
+    let config_path: Option<str> = .None
+    let i: u64 = 2u64
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--config" || flag == "-c" {
+            config_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--help" || flag == "-h" {
+            return CliCommand.Help
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+    CliCommand.ConfigCheck { config_path }
+}
+
+priv fn parse_verify_trace(args: [str]) -> CliCommand fails { CliError } {
+    let journal_path: str = ""
+    let spec_path: str = "spec/Vein.tla"
+    let tla_blood_path: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let export_only: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--journal" || flag == "-j" {
+            journal_path = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--spec" {
+            spec_path = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--tla-blood" {
+            tla_blood_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--out-dir" {
+            out_dir = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--export-only" {
+            export_only = true
+        } else if flag == "--help" || flag == "-h" {
+            return CliCommand.Help
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+    let j = require_non_empty_flag(journal_path, "--journal", "verify-trace")?
+    CliCommand.VerifyTrace {
+        journal_path: j,
+        spec_path,
+        tla_blood_path,
+        out_dir,
+        export_only,
+    }
+}
+
+priv fn parse_daemon(args: [str]) -> CliCommand fails { CliError } {
+    let config_path: Option<str> = .None
+    let socket_path: Option<str> = .None
+    let dry_run: bool = false
+    let once: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--config" || flag == "-c" {
+            config_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--socket" || flag == "-s" {
+            socket_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--dry-run" {
+            dry_run = true
+        } else if flag == "--once" {
+            once = true
+        } else if flag == "--help" || flag == "-h" {
+            return CliCommand.Help
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+    CliCommand.Daemon { config_path, socket_path, dry_run, once }
+}
+
+priv fn parse_socket_only(args: [str], start_idx: u64) -> (Option<str>, Option<str>, bool) fails { CliError } {
+    let config_path: Option<str> = .None
+    let socket_path: Option<str> = .None
+    let i: u64 = start_idx
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--config" || flag == "-c" {
+            config_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--socket" || flag == "-s" {
+            socket_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--help" || flag == "-h" {
+            return (config_path, socket_path, true)
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+    (config_path, socket_path, false)
+}
+
+priv fn parse_lane(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() < 2u64 {
+        fail CliError.Usage {
+            message: "usage: vein lane <launch|send|status|pause|resume|takeover|claim-done|object-done|close> [flags]",
+        }
+    }
+    let sub: str = args[1u64]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        return CliCommand.Help
+    }
+
+    let config_path: Option<str> = .None
+    let socket_path: Option<str> = .None
+    let lane_id: str = ""
+    let harness: str = ""
+    let cwd: str = ""
+    let thread_id: str = ""
+    let channel_id: str = ""
+    let brief: str = ""
+    let model: str = ""
+    let thought_level: str = ""
+    let mode: str = ""
+    let permission_profile: str = ""
+    let text: str = ""
+    let reason: str = ""
+    let evidence: str = ""
+    let note: str = ""
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--config" || flag == "-c" {
+            config_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--socket" || flag == "-s" {
+            socket_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--id" {
+            lane_id = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--harness" {
+            harness = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--cwd" {
+            cwd = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--thread" {
+            thread_id = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--channel" {
+            channel_id = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--brief" {
+            brief = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--model" {
+            model = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--thought" {
+            thought_level = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--mode" {
+            mode = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--profile" {
+            permission_profile = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--text" {
+            text = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--reason" {
+            reason = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--evidence" {
+            evidence = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--note" {
+            note = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--help" || flag == "-h" {
+            return CliCommand.Help
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+
+    if sub == "launch" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane launch")?
+        let h = require_non_empty_flag(harness, "--harness", "lane launch")?
+        let d = require_non_empty_flag(cwd, "--cwd", "lane launch")?
+        return CliCommand.LaneLaunch {
+            config_path,
+            socket_path,
+            lane_id: id,
+            harness: h,
+            cwd: d,
+            thread_id,
+            channel_id,
+            brief,
+            model,
+            thought_level,
+            mode,
+            permission_profile,
+        }
+    }
+    if sub == "send" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane send")?
+        let tx = require_non_empty_flag(text, "--text", "lane send")?
+        return CliCommand.LaneSend {
+            config_path,
+            socket_path,
+            lane_id: id,
+            text: tx,
+        }
+    }
+    if sub == "status" {
+        let id_opt: Option<str> = if lane_id.trim().is_empty() { .None } else { .Some(lane_id) }
+        return CliCommand.LaneStatus {
+            config_path,
+            socket_path,
+            lane_id: id_opt,
+        }
+    }
+    if sub == "pause" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane pause")?
+        return CliCommand.LanePause {
+            config_path,
+            socket_path,
+            lane_id: id,
+            reason,
+        }
+    }
+    if sub == "resume" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane resume")?
+        return CliCommand.LaneResume {
+            config_path,
+            socket_path,
+            lane_id: id,
+            reason,
+        }
+    }
+    if sub == "takeover" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane takeover")?
+        return CliCommand.LaneTakeover {
+            config_path,
+            socket_path,
+            lane_id: id,
+            reason,
+        }
+    }
+    if sub == "claim-done" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane claim-done")?
+        let ev = require_non_empty_flag(evidence, "--evidence", "lane claim-done")?
+        return CliCommand.LaneClaimDone {
+            config_path,
+            socket_path,
+            lane_id: id,
+            evidence: ev,
+        }
+    }
+    if sub == "object-done" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane object-done")?
+        let r = require_non_empty_flag(reason, "--reason", "lane object-done")?
+        return CliCommand.LaneObjectDone {
+            config_path,
+            socket_path,
+            lane_id: id,
+            reason: r,
+        }
+    }
+    if sub == "close" {
+        let id = require_non_empty_flag(lane_id, "--id", "lane close")?
+        return CliCommand.LaneClose {
+            config_path,
+            socket_path,
+            lane_id: id,
+            note,
+        }
+    }
+    fail CliError.UnknownCommand { name: "lane ${sub}" }
+}
+
+priv fn parse_reply(args: [str]) -> CliCommand fails { CliError } {
+    let config_path: Option<str> = .None
+    let socket_path: Option<str> = .None
+    let channel_id: str = ""
+    let thread_id: str = ""
+    let text: str = ""
+    let lane_id: str = ""
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--config" || flag == "-c" {
+            config_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--socket" || flag == "-s" {
+            socket_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--channel" {
+            channel_id = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--thread" {
+            thread_id = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--text" {
+            text = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--lane" {
+            lane_id = take_flag_value(args, mut i, flag, inline_val)?
+        } else if flag == "--help" || flag == "-h" {
+            return CliCommand.Help
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+
+    let ch = require_non_empty_flag(channel_id, "--channel", "reply")?
+    let tx = require_non_empty_flag(text, "--text", "reply")?
+    CliCommand.Reply {
+        config_path,
+        socket_path,
+        channel_id: ch,
+        thread_id,
+        text: tx,
+        lane_id,
+    }
+}
+
+/// Pure CLI argument parser covering every `vein` subcommand and flag.
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.is_empty() {
+        return CliCommand.Help
+    }
+    let cmd: str = args[0u64]
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return CliCommand.Version
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return CliCommand.Help
+    }
+    if cmd == "init" {
+        return parse_init(args)?
+    }
+    if cmd == "config" {
+        return parse_config(args)?
+    }
+    if cmd == "verify-trace" {
+        return parse_verify_trace(args)?
+    }
+    if cmd == "daemon" {
+        return parse_daemon(args)?
+    }
+    if cmd == "mcp" {
+        let (cfg, sock, help) = parse_socket_only(args, 1u64)?
+        if help {
+            return CliCommand.Help
+        }
+        return CliCommand.Mcp { config_path: cfg, socket_path: sock }
+    }
+    if cmd == "health" {
+        let (cfg, sock, help) = parse_socket_only(args, 1u64)?
+        if help {
+            return CliCommand.Help
+        }
+        return CliCommand.Health { config_path: cfg, socket_path: sock }
+    }
+    if cmd == "lane" {
+        return parse_lane(args)?
+    }
+    if cmd == "reply" {
+        return parse_reply(args)?
+    }
+    fail CliError.UnknownCommand { name: cmd.clone() }
+}
+
+/// Returns concise CLI usage documentation.
+pub fn usage_text() -> str {
+    "vein ${VEIN_VERSION} - formally verified messenger-to-agent orchestrator\n\nUSAGE:\n  vein version\n  vein init [--format toml|json] [--out <path>] [--force]\n  vein config check [--config <path>]\n  vein verify-trace --journal <path> [--spec <path>] [--tla-blood <path>] [--out-dir <dir>] [--export-only]\n  vein daemon [--config <path>] [--socket <path>] [--dry-run] [--once]\n  vein mcp [--socket <path>] [--config <path>]\n  vein health [--socket <path>] [--config <path>]\n  vein lane launch --id <id> --harness <name> --cwd <dir> [--thread <tid>] [--channel <cid>] [--brief <text>] [--model <m>] [--thought <lvl>] [--mode <mode>] [--profile <prof>]\n  vein lane send --id <id> --text <text>\n  vein lane status [--id <id>]\n  vein lane pause --id <id> [--reason <r>]\n  vein lane resume --id <id> [--reason <r>]\n  vein lane takeover --id <id> [--reason <r>]\n  vein lane claim-done --id <id> --evidence <text>\n  vein lane object-done --id <id> --reason <text>\n  vein lane close --id <id> [--note <text>]\n  vein reply --channel <cid> [--thread <tid>] --text <text> [--lane <id>]\n"
+}
+
+/// Generates a ready-to-edit starter `vein.toml` matching `vein_core.VeinConfig` 100%.
+pub fn generate_starter_config_toml() -> str {
+    let b = std.bytes.Bytes.with_capacity(2_048u64)
+    b.push_str("# vein starter configuration\n")
+    b.push_str("# Validate with: vein config check --config vein.toml\n\n")
+    b.push_str("socket_path = \"/tmp/vein.sock\"\n")
+    b.push_str("data_dir = \".vein\"\n")
+    b.push_str("max_queue = 16\n")
+    b.push_str("idle_timeout_secs = 300\n")
+    b.push_str("objection_window_secs = 300\n\n")
+
+    b.push_str("[lead]\n")
+    b.push_str("harness = \"agy\"\n")
+    b.push_str("cwd = \".\"\n")
+    b.push_str("model = \"\"\n")
+    b.push_str("thought_level = \"high\"\n")
+    b.push_str("mode = \"\"\n")
+    b.push_str("permission_profile = \"lead-readonly\"\n\n")
+
+    b.push_str("# Verified harness presets (ACP and CLI/NDJSON)\n")
+    b.push_str("[[harnesses]]\n")
+    b.push_str("name = \"agy\"\n")
+    b.push_str("kind = \"acp\"\n")
+    b.push_str("preset = \"agy\"\n")
+    b.push_str("command = \"agy\"\n")
+    b.push_str("args = [\"acp\"]\n")
+    b.push_str("thought_level = \"high\"\n")
+    b.push_str("idle_timeout_secs = 300\n")
+    b.push_str("env_strip = [\"SSL_CERT_FILE\", \"SSL_CERT_DIR\", \"NODE_EXTRA_CA_CERTS\"]\n\n")
+
+    b.push_str("[[harnesses]]\n")
+    b.push_str("name = \"claude\"\n")
+    b.push_str("kind = \"cli_ndjson\"\n")
+    b.push_str("preset = \"claude\"\n")
+    b.push_str("idle_timeout_secs = 300\n\n")
+
+    b.push_str("[[harnesses]]\n")
+    b.push_str("name = \"codex\"\n")
+    b.push_str("kind = \"cli_ndjson\"\n")
+    b.push_str("preset = \"codex\"\n")
+    b.push_str("idle_timeout_secs = 300\n\n")
+
+    b.push_str("[[harnesses]]\n")
+    b.push_str("name = \"omo\"\n")
+    b.push_str("kind = \"cli_ndjson\"\n")
+    b.push_str("preset = \"omo\"\n")
+    b.push_str("idle_timeout_secs = 300\n\n")
+
+    b.push_str("# Messenger channels (set enabled = true and export token env vars to connect)\n")
+    b.push_str("[[channels]]\n")
+    b.push_str("name = \"slack-main\"\n")
+    b.push_str("platform = \"slack\"\n")
+    b.push_str("enabled = false\n")
+    b.push_str("bot_token_env = \"SLACK_BOT_TOKEN\"\n")
+    b.push_str("app_token_env = \"SLACK_APP_TOKEN\"\n")
+    b.push_str("bot_user_id = \"\"\n")
+    b.push_str("allowed_channels = []\n\n")
+
+    b.push_str("[[channels]]\n")
+    b.push_str("name = \"discord-main\"\n")
+    b.push_str("platform = \"discord\"\n")
+    b.push_str("enabled = false\n")
+    b.push_str("bot_token_env = \"DISCORD_BOT_TOKEN\"\n")
+    b.push_str("bot_user_id = \"\"\n")
+    b.push_str("allowed_channels = []\n")
+    b.push_str("intents = 37377\n\n")
+
+    b.push_str("# Deterministic permission policies\n")
+    b.push_str("[[permissions]]\n")
+    b.push_str("profile = \"lead-readonly\"\n")
+    b.push_str("role = \"lead\"\n")
+    b.push_str("default_decision = \"deny\"\n")
+    b.push_str("allow_tools = [\"read_file\", \"list_dir\", \"grep_search\", \"lane_launch\", \"lane_send\", \"lane_status\", \"lane_pause\", \"lane_resume\", \"lane_object_done\", \"lane_close\", \"messenger_reply\"]\n")
+    b.push_str("deny_tools = [\"run_command\", \"write_file\", \"edit_file\"]\n")
+    b.push_str("ask_tools = []\n\n")
+
+    b.push_str("[[permissions]]\n")
+    b.push_str("profile = \"read_only\"\n")
+    b.push_str("role = \"readonly\"\n")
+    b.push_str("default_decision = \"deny\"\n")
+    b.push_str("allow_tools = [\"read_file\", \"list_dir\", \"grep_search\"]\n")
+    b.push_str("deny_tools = [\"run_command\", \"write_file\", \"edit_file\"]\n")
+    b.push_str("ask_tools = []\n\n")
+
+    b.push_str("[[permissions]]\n")
+    b.push_str("profile = \"workspace_write\"\n")
+    b.push_str("role = \"worker\"\n")
+    b.push_str("default_decision = \"allow\"\n")
+    b.push_str("allow_tools = [\"read_file\", \"write_file\", \"edit_file\", \"run_command\"]\n")
+    b.push_str("deny_tools = []\n")
+    b.push_str("ask_tools = [\"git_push\", \"delete_file\"]\n\n")
+
+    b.push_str("[[permissions]]\n")
+    b.push_str("profile = \"ask_owner\"\n")
+    b.push_str("role = \"worker\"\n")
+    b.push_str("default_decision = \"ask\"\n")
+    b.push_str("allow_tools = [\"read_file\", \"list_dir\", \"grep_search\"]\n")
+    b.push_str("deny_tools = []\n")
+    b.push_str("ask_tools = [\"run_command\", \"write_file\", \"edit_file\"]\n\n")
+
+    b.push_str("# Deterministic CLI hooks (uncomment and point to executable scripts)\n")
+    b.push_str("# [hooks.verify_done]\n")
+    b.push_str("# command = \"./examples/hooks/verify-done.sh\"\n")
+    b.push_str("# args = []\n")
+    b.push_str("# timeout_ms = 30000\n")
+    b.push_str("#\n")
+    b.push_str("# [hooks.pre_post]\n")
+    b.push_str("# command = \"./examples/hooks/pre-post.sh\"\n")
+    b.push_str("# args = []\n")
+    b.push_str("# timeout_ms = 10000\n")
+    b.push_str("#\n")
+    b.push_str("# [hooks.on_permission]\n")
+    b.push_str("# command = \"./examples/hooks/on-permission.sh\"\n")
+    b.push_str("# args = []\n")
+    b.push_str("# timeout_ms = 10000\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Generates a ready-to-edit starter `vein.json` matching `vein_core.VeinConfig` 100%.
+pub fn generate_starter_config_json() -> str {
+    let cfg = vein_core.VeinConfig {
+        socket_path: DEFAULT_SOCKET_PATH,
+        data_dir: ".vein",
+        max_queue: 16u64,
+        idle_timeout_secs: 300u64,
+        objection_window_secs: 300u64,
+        lead: vein_core.LeadConfig {
+            harness: "agy",
+            cwd: ".",
+            model: "",
+            thought_level: "high",
+            mode: "",
+            permission_profile: "lead-readonly",
+        },
+        harnesses: [
+            vein_core.HarnessConfig {
+                name: "agy",
+                kind: "acp",
+                preset: "agy",
+                command: "agy",
+                args: ["acp"],
+                thought_level: "high",
+                idle_timeout_secs: 300u64,
+                env_strip: ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"],
+            },
+            vein_core.HarnessConfig {
+                name: "claude",
+                kind: "cli_ndjson",
+                preset: "claude",
+                idle_timeout_secs: 300u64,
+            },
+            vein_core.HarnessConfig {
+                name: "codex",
+                kind: "cli_ndjson",
+                preset: "codex",
+                idle_timeout_secs: 300u64,
+            },
+            vein_core.HarnessConfig {
+                name: "omo",
+                kind: "cli_ndjson",
+                preset: "omo",
+                idle_timeout_secs: 300u64,
+            },
+        ],
+        channels: [
+            vein_core.ChannelConfig {
+                name: "slack-main",
+                platform: "slack",
+                enabled: false,
+                bot_token_env: "SLACK_BOT_TOKEN",
+                app_token_env: "SLACK_APP_TOKEN",
+                bot_user_id: "",
+                allowed_channels: [],
+            },
+            vein_core.ChannelConfig {
+                name: "discord-main",
+                platform: "discord",
+                enabled: false,
+                bot_token_env: "DISCORD_BOT_TOKEN",
+                bot_user_id: "",
+                allowed_channels: [],
+                intents: 37377u64,
+            },
+        ],
+        permissions: [
+            vein_core.PermissionPolicy {
+                profile: "lead-readonly",
+                role: "lead",
+                default_decision: "deny",
+                allow_tools: [
+                    "read_file",
+                    "list_dir",
+                    "grep_search",
+                    "lane_launch",
+                    "lane_send",
+                    "lane_status",
+                    "lane_pause",
+                    "lane_resume",
+                    "lane_object_done",
+                    "lane_close",
+                    "messenger_reply",
+                ],
+                deny_tools: ["run_command", "write_file", "edit_file"],
+                ask_tools: [],
+            },
+            vein_core.PermissionPolicy {
+                profile: "read_only",
+                role: "readonly",
+                default_decision: "deny",
+                allow_tools: ["read_file", "list_dir", "grep_search"],
+                deny_tools: ["run_command", "write_file", "edit_file"],
+                ask_tools: [],
+            },
+            vein_core.PermissionPolicy {
+                profile: "workspace_write",
+                role: "worker",
+                default_decision: "allow",
+                allow_tools: ["read_file", "write_file", "edit_file", "run_command"],
+                deny_tools: [],
+                ask_tools: ["git_push", "delete_file"],
+            },
+            vein_core.PermissionPolicy {
+                profile: "ask_owner",
+                role: "worker",
+                default_decision: "ask",
+                allow_tools: ["read_file", "list_dir", "grep_search"],
+                deny_tools: [],
+                ask_tools: ["run_command", "write_file", "edit_file"],
+            },
+        ],
+        hooks: vein_core.HooksConfig {},
+    }
+    "${std.json.encode_pretty(cfg)}\n"
+}
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves config file path: explicit `--config` > `VEIN_CONFIG` > `vein.toml` > `vein.json`.
+pub fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if explicit is .Some(p) {
+        if !p.trim().is_empty() {
+            return .Some(p.clone())
+        }
+    }
+    if std.sys.Env.var("VEIN_CONFIG") is .Some(env_p) {
+        if !env_p.trim().is_empty() {
+            return .Some(env_p)
+        }
+    }
+    if file_exists_quiet("vein.toml") {
+        return .Some("vein.toml")
+    }
+    if file_exists_quiet("vein.json") {
+        return .Some("vein.json")
+    }
+    .None
+}
+
+/// Resolves daemon socket path: `--socket` > `VEIN_SOCKET` > config `socket_path` > `/tmp/vein.sock`.
+pub fn resolve_socket_path(
+    explicit_socket: Option<str>,
+    explicit_config: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    if explicit_socket is .Some(s) {
+        if !s.trim().is_empty() {
+            return s.clone()
+        }
+    }
+    if std.sys.Env.var("VEIN_SOCKET") is .Some(env_s) {
+        if !env_s.trim().is_empty() {
+            return env_s
+        }
+    }
+    if resolve_config_path(explicit_config) is .Some(cfg_path) {
+        let loaded: Result<vein_core.VeinConfig, vein_journal.JournalError> = try {
+            vein_journal.load_config_file(cfg_path)?
+        }
+        if loaded is .Ok(cfg) {
+            if !cfg.socket_path.trim().is_empty() {
+                return cfg.socket_path
+            }
+        }
+    }
+    DEFAULT_SOCKET_PATH
+}
+
+/// Checks Antigravity CLI settings files for `always-proceed` when `agy` is configured.
+pub fn check_agy_warnings(cfg: vein_core.VeinConfig) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let uses_agy: bool = cfg.lead.harness == "agy"
+    for h in cfg.harnesses {
+        if h.preset == "agy" || h.name == "agy" || h.command == "agy" {
+            uses_agy = true
+        }
+    }
+    let warnings: Vec<str> = []
+    if !uses_agy {
+        return warnings
+    }
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => return warnings,
+    }
+    if home.is_empty() {
+        return warnings
+    }
+    let candidates: [str] = [
+        std.path.join(home, ".gemini/antigravity-cli/settings.json"),
+        std.path.join(home, ".gemini/antigravity/settings.json"),
+        std.path.join(home, ".antigravity/settings.json"),
+    ]
+    for path in candidates {
+        if vein_harness.check_agy_always_proceed_warning(path) is .Some(w) {
+            warnings.push(w)
+        }
+    }
+    warnings
+}

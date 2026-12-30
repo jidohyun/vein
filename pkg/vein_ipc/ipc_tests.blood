@@ -1,0 +1,425 @@
+namespace vein_ipc
+
+priv fn mock_ipc_handler(req: IpcRequest) -> IpcResponse {
+    match req {
+        .LaneLaunch(a) => {
+            if a.lane_id == "blocked" {
+                IpcResponse.err("invalid_transition", "lane already exists")
+            } else {
+                IpcResponse.ok_json("{\"op\":\"lane_launch\",\"lane_id\":\"${a.lane_id}\",\"harness\":\"${a.harness}\",\"cwd\":\"${a.cwd}\",\"model\":\"${a.model}\",\"thought_level\":\"${a.thought_level}\",\"mode\":\"${a.mode}\",\"permission_profile\":\"${a.permission_profile}\"}")
+            }
+        }
+        .LaneSend(a) => {
+            if a.lane_id == "paused-lane" {
+                IpcResponse.err("lane_paused", "cannot send to paused lane")
+            } else {
+                IpcResponse.ok_json("{\"op\":\"lane_send\",\"lane_id\":\"${a.lane_id}\",\"text\":\"${a.text}\"}")
+            }
+        }
+        .LaneStatus(a) => {
+            let target = match a.target_lane() {
+                .Some(id) => id,
+                .None => "all",
+            }
+            IpcResponse.ok_json("{\"op\":\"lane_status\",\"target\":\"$target\"}")
+        }
+        .LanePause(a) => IpcResponse.ok_json("{\"op\":\"lane_pause\",\"lane_id\":\"${a.lane_id}\",\"reason\":\"${a.reason}\"}"),
+        .LaneResume(a) => IpcResponse.ok_json("{\"op\":\"lane_resume\",\"lane_id\":\"${a.lane_id}\",\"reason\":\"${a.reason}\"}"),
+        .LaneClaimDone(a) => IpcResponse.ok_json("{\"op\":\"lane_claim_done\",\"lane_id\":\"${a.lane_id}\",\"evidence\":\"${a.evidence}\"}"),
+        .LaneObjectDone(a) => IpcResponse.ok_json("{\"op\":\"lane_object_done\",\"lane_id\":\"${a.lane_id}\",\"reason\":\"${a.reason}\"}"),
+        .LaneClose(a) => {
+            if a.lane_id == "unverified-lane" {
+                IpcResponse.err("unverified_close", "lane must pass verify_done before ApproveClose")
+            } else {
+                IpcResponse.ok_json("{\"op\":\"lane_close\",\"action\":\"ApproveClose\",\"lane_id\":\"${a.lane_id}\",\"note\":\"${a.note}\"}")
+            }
+        }
+        .MessengerReply(a) => IpcResponse.ok_json("{\"op\":\"messenger_reply\",\"channel_id\":\"${a.channel_id}\",\"thread_id\":\"${a.thread_id}\",\"lane_id\":\"${a.lane_id}\",\"text\":\"${a.text}\"}"),
+        .DaemonHealth(_) => IpcResponse.ok_typed(DaemonHealthResult {
+            status: "ok",
+            uptime_secs: 42u64,
+            active_lanes: 3u64,
+            lead_state: "idle",
+        }),
+    }
+}
+
+priv fn round_trip_unix(
+    server: IpcServer,
+    client: IpcClient,
+    req: IpcRequest,
+) -> (IpcRequest, IpcResponse) needs { std.sys.Net, std.sys.Unix } fails { IpcError } {
+    let ex = client.begin(req)?
+    let serve_res: Result<IpcRequest, IpcError> = try {
+        server.accept_one(mock_ipc_handler)?
+    }
+    match serve_res {
+        .Ok(received) => {
+            let resp = IpcClientExchange.finish(move ex)?
+            (received, resp)
+        }
+        .Err(e) => {
+            IpcClientExchange.abort(move ex)
+            fail e
+        }
+    }
+}
+
+priv fn drain_outbound_texts(mut session: mcp.Session) -> Vec<str> fails { std.Malformed } {
+    let msgs = session.take_outbound()
+    let out: Vec<str> = []
+    for m in msgs {
+        out.push(m.bytes.to_str()?)
+    }
+    out
+}
+
+priv fn feed_and_collect(mut session: mcp.Session, raw: str, handle: IpcRequest -> IpcResponse) -> Vec<str> fails { std.Malformed } {
+    if session.feed(raw) is .Some(ev) {
+        process_mcp_event(mut session, ev, handle)
+    }
+    drain_outbound_texts(mut session)?
+}
+
+priv fn extract_tool_result_text_and_err(rpc_json: str) -> (str, bool) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(rpc_json)
+    let res = root.field("result")?
+    let content = res.field("content")?
+    let first = content.index(0u64)?
+    let txt = first.field("text")?.as_str()?
+    let is_err = res.bool_or("isError", false)?
+    (txt, is_err)
+}
+
+test "unix socket IPC round-trip verifies 0o600 mode, UID check, all 10 ops, and error responses" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "vipc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = tmp.join("d.sock")?
+
+        let server = IpcServer.bind(sock_path)?
+        defer IpcServer.close(move server)
+
+        let st = std.sys.Fs.stat(sock_path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+        assert server.expected_uid() == current_uid()?
+        assert server.path() == sock_path
+
+        let c = IpcClient.new(sock_path)
+
+        let (req0, r0) = round_trip_unix(server, c, .DaemonHealth(DaemonHealthArgs {}))?
+        assert req0.op_name() == "daemon_health"
+        assert r0.ok
+        let health = std.json.decode<DaemonHealthResult>(r0.result_json) catch {
+            e => fail IpcError.Codec { message: e.format() }
+        }
+        assert health.status == "ok"
+        assert health.uptime_secs == 42u64
+        assert health.active_lanes == 3u64
+        assert health.lead_state == "idle"
+
+        let (req1, r1) = round_trip_unix(
+            server,
+            c,
+            .LaneLaunch(LaneLaunchArgs {
+                lane_id: "lane-1",
+                harness: "agy",
+                cwd: "/tmp/work",
+                thread_id: "t-1",
+                channel_id: "c-1",
+                brief: "build feature",
+                model: "gemini-4-neon",
+                thought_level: "high",
+                mode: "default",
+                permission_profile: "strict",
+            }),
+        )?
+        assert req1.op_name() == "lane_launch"
+        assert r1.ok
+        assert r1.result_json.contains("\"lane_id\":\"lane-1\"")
+        assert r1.result_json.contains("\"permission_profile\":\"strict\"")
+
+        let (req2, r2) = round_trip_unix(server, c, .LaneSend(LaneSendArgs { lane_id: "lane-1", text: "hello" }))?
+        assert req2.op_name() == "lane_send"
+        assert r2.ok
+        assert r2.result_json.contains("\"text\":\"hello\"")
+
+        let (req3, r3) = round_trip_unix(server, c, .LaneStatus(LaneStatusArgs {}))?
+        assert req3.op_name() == "lane_status"
+        assert r3.ok
+        assert r3.result_json.contains("\"target\":\"all\"")
+
+        let (_, r3_one) = round_trip_unix(server, c, .LaneStatus(LaneStatusArgs { lane_id: .Some("lane-1") }))?
+        assert r3_one.ok
+        assert r3_one.result_json.contains("\"target\":\"lane-1\"")
+
+        let (req4, r4) = round_trip_unix(server, c, .LanePause(LanePauseArgs { lane_id: "lane-1", reason: "human check" }))?
+        assert req4.op_name() == "lane_pause"
+        assert r4.ok
+        assert r4.result_json.contains("\"reason\":\"human check\"")
+
+        let (req5, r5) = round_trip_unix(server, c, .LaneResume(LaneResumeArgs { lane_id: "lane-1", reason: "continue" }))?
+        assert req5.op_name() == "lane_resume"
+        assert r5.ok
+        assert r5.result_json.contains("\"reason\":\"continue\"")
+
+        let (req6, r6) = round_trip_unix(server, c, .LaneClaimDone(LaneClaimDoneArgs { lane_id: "lane-1", evidence: "tests green" }))?
+        assert req6.op_name() == "lane_claim_done"
+        assert r6.ok
+        assert r6.result_json.contains("\"evidence\":\"tests green\"")
+
+        let (req7, r7) = round_trip_unix(server, c, .LaneObjectDone(LaneObjectDoneArgs { lane_id: "lane-1", reason: "missing lint" }))?
+        assert req7.op_name() == "lane_object_done"
+        assert r7.ok
+        assert r7.result_json.contains("\"reason\":\"missing lint\"")
+
+        let (req8, r8) = round_trip_unix(server, c, .LaneClose(LaneCloseArgs { lane_id: "lane-1", note: "approved" }))?
+        assert req8.op_name() == "lane_close"
+        assert r8.ok
+        assert r8.result_json.contains("\"action\":\"ApproveClose\"")
+
+        let (req9, r9) = round_trip_unix(
+            server,
+            c,
+            .MessengerReply(MessengerReplyArgs {
+                channel_id: "C123",
+                thread_id: "1700.1",
+                text: "done!",
+                lane_id: "lane-1",
+            }),
+        )?
+        assert req9.op_name() == "messenger_reply"
+        assert r9.ok
+        assert r9.result_json.contains("\"channel_id\":\"C123\"")
+
+        // Domain refusal response round-trip
+        let (_, r_err) = round_trip_unix(server, c, .LaneClose(LaneCloseArgs { lane_id: "unverified-lane", note: "" }))?
+        assert !r_err.ok
+        assert r_err.error_code == "unverified_close"
+        assert r_err.error_message.contains("verify_done")
+    }
+}
+
+test "unix socket server rejects unauthorized peer UID without invoking handler" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "vuid")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = tmp.join("a.sock")?
+
+        let my_uid = current_uid()?
+        let wrong_uid = if my_uid == 0u32 { 1u32 } else { my_uid - 1u32 }
+        let server = IpcServer.bind_for_uid(sock_path, wrong_uid)?
+        defer IpcServer.close(move server)
+
+        let c = IpcClient.new(sock_path)
+        let ex = c.begin(.DaemonHealth(DaemonHealthArgs {}))?
+
+        let accept_res: Result<IpcRequest, IpcError> = try {
+            server.accept_one(mock_ipc_handler)?
+        }
+        let client_res: Result<IpcResponse, IpcError> = try {
+            IpcClientExchange.finish(move ex)?
+        }
+        assert client_res.is_err()
+
+        match accept_res {
+            .Err(.UnauthorizedPeer { peer_uid, expected_uid }) => {
+                assert peer_uid == my_uid
+                assert expected_uid == wrong_uid
+            }
+            .Err(other) => fail other,
+            .Ok(_) => fail IpcError.Codec { message: "expected unauthorized peer rejection" },
+        }
+    }
+}
+
+test "unix socket server removes stale socket and refuses to steal active socket" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "vst")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sock_path = tmp.join("s.sock")?
+
+        // Create a real Unix socket and close the listener without unlinking to leave a stale socket.
+        let stale_fd = std.sys.Unix.listen_with_mode(sock_path, 4i32, 0o600u32)?
+        std.sys.Net.close_quiet(move stale_fd)
+        assert std.sys.Fs.exists(sock_path)?
+
+        // Re-binding must remove the stale socket and succeed with mode 0o600.
+        let server = IpcServer.bind(sock_path)?
+        defer IpcServer.close(move server)
+
+        let st = std.sys.Fs.stat(sock_path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        // A second bind against an active listener must fail with Exists rather than unlinking it.
+        let dup_rejected = try {
+            let dup = IpcServer.bind(sock_path)?
+            IpcServer.close(move dup)
+            false
+        } catch {
+            IpcError.Io { kind: .Exists, .. } => true,
+            other => fail IpcError.Codec { message: "unexpected duplicate bind error: ${other.describe()}" },
+        }
+        assert dup_rejected
+    }
+}
+
+test "unix socket path validation rejects empty and overlong paths" {
+    provide { std.sys.Host } {
+        let empty_rejected = try {
+            let s = IpcServer.bind("")?
+            IpcServer.close(move s)
+            false
+        } catch {
+            IpcError.InvalidPath { .. } => true,
+            other => fail IpcError.Codec { message: "unexpected empty path error: ${other.describe()}" },
+        }
+        assert empty_rejected
+
+        let long_path = "/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.sock"
+        let long_rejected = try {
+            let s = IpcServer.bind(long_path)?
+            IpcServer.close(move s)
+            false
+        } catch {
+            IpcError.InvalidPath { .. } => true,
+            other => fail IpcError.Codec { message: "unexpected long path error: ${other.describe()}" },
+        }
+        assert long_rejected
+    }
+}
+
+test "mcp catalog validates all 9 tool schemas and session serves initialize, tools/list, and tools/call" {
+    let catalog = build_mcp_catalog()?
+    let tools = catalog.tools()
+    assert tools.len() == MCP_TOOL_COUNT
+
+    let session = new_mcp_session()?
+
+    // 1. initialize
+    let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-client","version":"0.1.0"}}}"#
+    let init_out = feed_and_collect(mut session, init_req, mock_ipc_handler)?
+    assert init_out.len() == 1u64
+    let init_root = std.json.Cursor.new(init_out[0u64])
+    let srv_info = init_root.field("result")?.field("serverInfo")?
+    assert srv_info.field("name")?.as_str()? == MCP_SERVER_NAME
+    assert srv_info.field("version")?.as_str()? == MCP_SERVER_VERSION
+
+    // 2. notifications/initialized
+    let note_out = feed_and_collect(
+        mut session,
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        mock_ipc_handler,
+    )?
+    assert note_out.is_empty()
+
+    // 3. tools/list returns all 9 tools
+    let list_out = feed_and_collect(
+        mut session,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        mock_ipc_handler,
+    )?
+    assert list_out.len() == 1u64
+    let list_json = list_out[0u64]
+    assert list_json.contains("\"name\":\"lane_launch\"")
+    assert list_json.contains("\"name\":\"lane_send\"")
+    assert list_json.contains("\"name\":\"lane_status\"")
+    assert list_json.contains("\"name\":\"lane_pause\"")
+    assert list_json.contains("\"name\":\"lane_resume\"")
+    assert list_json.contains("\"name\":\"lane_claim_done\"")
+    assert list_json.contains("\"name\":\"lane_object_done\"")
+    assert list_json.contains("\"name\":\"lane_close\"")
+    assert list_json.contains("\"name\":\"messenger_reply\"")
+    // Verify lane_close does NOT expose ObjectionTimeoutClose / timeout mode
+    assert !list_json.contains("ObjectionTimeoutClose")
+
+    // 4. tools/call succeeds for all 9 tools
+    let calls: Vec<(str, str)> = [
+        (
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"lane_launch","arguments":{"lane_id":"l1","harness":"agy","cwd":"/tmp","model":"gemini-4-neon","thought_level":"high"}}}"#,
+            "\"op\":\"lane_launch\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"lane_send","arguments":{"lane_id":"l1","text":"start work"}}}"#,
+            "\"op\":\"lane_send\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"lane_status","arguments":{}}}"#,
+            "\"target\":\"all\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"lane_pause","arguments":{"lane_id":"l1","reason":"review"}}}"#,
+            "\"op\":\"lane_pause\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"lane_resume","arguments":{"lane_id":"l1","reason":"go"}}}"#,
+            "\"op\":\"lane_resume\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"lane_claim_done","arguments":{"lane_id":"l1","evidence":"all tests pass"}}}"#,
+            "\"op\":\"lane_claim_done\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"lane_object_done","arguments":{"lane_id":"l1","reason":"lint warning"}}}"#,
+            "\"op\":\"lane_object_done\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"lane_close","arguments":{"lane_id":"l1","note":"lgtm"}}}"#,
+            "\"action\":\"ApproveClose\"",
+        ),
+        (
+            r#"{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"messenger_reply","arguments":{"channel_id":"C1","thread_id":"T1","text":"shipped","lane_id":"l1"}}}"#,
+            "\"op\":\"messenger_reply\"",
+        ),
+    ]
+    for (req_json, expected_substr) in calls {
+        let out = feed_and_collect(mut session, req_json, mock_ipc_handler)?
+        assert out.len() == 1u64
+        let (text, is_err) = extract_tool_result_text_and_err(out[0u64])?
+        assert !is_err
+        assert text.contains(expected_substr)
+    }
+
+    // 5. Domain refusal (ok == false) maps to isError: true
+    let err_out = feed_and_collect(
+        mut session,
+        r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"lane_close","arguments":{"lane_id":"unverified-lane"}}}"#,
+        mock_ipc_handler,
+    )?
+    assert err_out.len() == 1u64
+    let (err_text, err_flag) = extract_tool_result_text_and_err(err_out[0u64])?
+    assert err_flag
+    assert err_text.contains("unverified_close")
+
+    // 6. Invalid arguments also map to isError: true
+    let bad_args_out = feed_and_collect(
+        mut session,
+        r#"{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"lane_send","arguments":{"lane_id":"","text":"hi"}}}"#,
+        mock_ipc_handler,
+    )?
+    assert bad_args_out.len() == 1u64
+    let (bad_text, bad_flag) = extract_tool_result_text_and_err(bad_args_out[0u64])?
+    assert bad_flag
+    assert bad_text.contains("invalid_arguments")
+}
+
+test "mcp ipc dispatcher maps unreachable daemon socket cleanly to isError true" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "vmcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let missing_sock = tmp.join("missing.sock")?
+
+        let session = new_mcp_session()?
+        let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0.1"}}}"#)
+        let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        let _ = session.take_outbound()
+
+        let ev = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lane_status","arguments":{}}}"#)
+        let .Some(mcp.Event.CallTool { call }) = ev else {
+            fail IpcError.Mcp { message: "expected CallTool event" }
+        }
+        let client = IpcClient.new(missing_sock)
+        let tool_res = dispatch_tool_call_ipc(call, client)
+        assert tool_res.is_error()
+    }
+}

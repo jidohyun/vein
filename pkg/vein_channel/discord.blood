@@ -1,0 +1,1052 @@
+/// Discord Gateway v10 (WSS) and REST API (HTTPS) adapter for `vein_channel`.
+namespace vein_channel
+
+pub const DISCORD_API_BASE: str = "https://discord.com/api/v10"
+pub const DISCORD_JSON_CONTENT_TYPE: str = "application/json"
+
+pub const DISCORD_INTENT_GUILDS: u64 = 1u64 << 0u64
+pub const DISCORD_INTENT_GUILD_MESSAGES: u64 = 1u64 << 9u64
+pub const DISCORD_INTENT_DIRECT_MESSAGES: u64 = 1u64 << 12u64
+pub const DISCORD_INTENT_MESSAGE_CONTENT: u64 = 1u64 << 15u64
+pub const DISCORD_DEFAULT_INTENTS: u64 =
+    (1u64 << 0u64) | (1u64 << 9u64) | (1u64 << 12u64) | (1u64 << 15u64)
+
+pub const DISCORD_OP_DISPATCH: u64 = 0u64
+pub const DISCORD_OP_HEARTBEAT: u64 = 1u64
+pub const DISCORD_OP_IDENTIFY: u64 = 2u64
+pub const DISCORD_OP_RESUME: u64 = 6u64
+pub const DISCORD_OP_RECONNECT: u64 = 7u64
+pub const DISCORD_OP_INVALID_SESSION: u64 = 9u64
+pub const DISCORD_OP_HELLO: u64 = 10u64
+pub const DISCORD_OP_HEARTBEAT_ACK: u64 = 11u64
+
+/// Configuration for Discord Gateway v10 and REST API calls.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DiscordConfig {
+    pub bot_token: str,
+    pub bot_user_id: str,
+    pub intents: u64 = DISCORD_DEFAULT_INTENTS,
+    pub api_base: str = "https://discord.com/api/v10",
+    pub ws_poll_ms: u64 = 150u64,
+    pub initial_backoff_ms: u64 = 1_000u64,
+    pub max_backoff_ms: u64 = 30_000u64,
+    pub dedupe_capacity: u64 = 4_096u64,
+}
+
+/// Decoded Discord Gateway v10 frame.
+@derive(std.Eq, std.Show)
+pub enum DiscordFrame {
+    Hello {
+        heartbeat_interval_ms: u64,
+    },
+    HeartbeatAck,
+    HeartbeatRequest,
+    Reconnect,
+    InvalidSession {
+        resumable: bool,
+    },
+    Ready {
+        seq: Option<u64>,
+        session_id: str,
+        resume_gateway_url: str,
+        bot_user_id: str,
+    },
+    Dispatch {
+        seq: Option<u64>,
+        event: InboundEvent,
+    },
+    Ignored {
+        op: u64,
+        seq: Option<u64>,
+        event_type: str,
+        reason: str,
+    },
+}
+
+/// Outcome of processing one inbound Discord Gateway text frame.
+@derive(std.Eq, std.Show)
+pub struct DiscordStepOutput {
+    pub send_frames: Vec<str>,
+    pub event: Option<InboundEvent>,
+    pub should_reconnect: bool,
+    pub reset_session: bool,
+    pub hello_received: bool,
+}
+
+// --- Wire DTOs for JSON encoding ---
+
+@derive(std.Json)
+priv struct DiscordIdentifyPropsWire {
+    os: str,
+    browser: str,
+    device: str,
+}
+
+@derive(std.Json)
+priv struct DiscordIdentifyDataWire {
+    token: str,
+    intents: u64,
+    properties: DiscordIdentifyPropsWire,
+}
+
+@derive(std.Json)
+priv struct DiscordIdentifyWire {
+    op: u64,
+    d: DiscordIdentifyDataWire,
+}
+
+@derive(std.Json)
+priv struct DiscordResumeDataWire {
+    token: str,
+    session_id: str,
+    seq: u64,
+}
+
+@derive(std.Json)
+priv struct DiscordResumeWire {
+    op: u64,
+    d: DiscordResumeDataWire,
+}
+
+@derive(std.Json, Copy)
+priv struct DiscordHeartbeatWire {
+    op: u64,
+    d: Option<u64>,
+}
+
+@derive(std.Json)
+priv struct DiscordMessageRefWire {
+    message_id: str,
+    fail_if_not_exists: bool,
+}
+
+@derive(std.Json)
+priv struct DiscordPostMessageWire {
+    content: str,
+    @std.Json(omit_empty)
+    message_reference: Option<DiscordMessageRefWire> = .None,
+}
+
+@derive(std.Json)
+priv struct DiscordButtonWire {
+    @std.Json(rename: "type")
+    kind: u64,
+    style: u64,
+    label: str,
+    custom_id: str,
+}
+
+@derive(std.Json)
+priv struct DiscordActionRowWire {
+    @std.Json(rename: "type")
+    kind: u64,
+    components: Vec<DiscordButtonWire>,
+}
+
+@derive(std.Json)
+priv struct DiscordApprovalMessageWire {
+    content: str,
+    @std.Json(omit_empty)
+    message_reference: Option<DiscordMessageRefWire> = .None,
+    components: Vec<DiscordActionRowWire>,
+}
+
+@derive(std.Json)
+priv struct DiscordInteractionDataWire {
+    content: str,
+}
+
+@derive(std.Json)
+priv struct DiscordInteractionAckWire {
+    @std.Json(rename: "type")
+    kind: u64,
+    @std.Json(omit_empty)
+    data: Option<DiscordInteractionDataWire> = .None,
+}
+
+/// Ensures the Discord Gateway WebSocket URL includes `?v=10&encoding=json`.
+pub fn normalize_discord_gateway_url(base_url: str) -> str {
+    if base_url.contains("encoding=json") {
+        return base_url.clone()
+    }
+    if base_url.contains("?") {
+        "${base_url}&v=10&encoding=json"
+    } else if base_url.ends_with("/") {
+        "${base_url}?v=10&encoding=json"
+    } else {
+        "${base_url}/?v=10&encoding=json"
+    }
+}
+
+/// Encodes a Discord Gateway Op 2 Identify payload.
+pub fn encode_identify(token: str, intents: u64) -> str {
+    std.json.encode(DiscordIdentifyWire {
+        op: DISCORD_OP_IDENTIFY,
+        d: DiscordIdentifyDataWire {
+            token: token.clone(),
+            intents,
+            properties: DiscordIdentifyPropsWire {
+                os: "macos",
+                browser: "vein",
+                device: "vein",
+            },
+        },
+    })
+}
+
+/// Encodes a Discord Gateway Op 6 Resume payload.
+pub fn encode_resume(token: str, session_id: str, seq: u64) -> str {
+    std.json.encode(DiscordResumeWire {
+        op: DISCORD_OP_RESUME,
+        d: DiscordResumeDataWire {
+            token: token.clone(),
+            session_id: session_id.clone(),
+            seq,
+        },
+    })
+}
+
+/// Encodes a Discord Gateway Op 1 Heartbeat payload (`{"op":1,"d":null}` or `{"op":1,"d":<seq>}`).
+pub fn encode_heartbeat(last_seq: Option<u64>) -> str {
+    std.json.encode(DiscordHeartbeatWire {
+        op: DISCORD_OP_HEARTBEAT,
+        d: last_seq,
+    })
+}
+
+/// Encodes a Discord channel message JSON body.
+/// If `reply.thread_id` is non-empty and differs from `reply.channel_id`, attaches `message_reference`.
+pub fn encode_discord_post_message(reply: OutboundReply) -> str {
+    let msg_ref: Option<DiscordMessageRefWire> =
+        if !reply.thread_id.is_empty() && reply.thread_id != reply.channel_id {
+            .Some(DiscordMessageRefWire {
+                message_id: reply.thread_id.clone(),
+                fail_if_not_exists: false,
+            })
+        } else {
+            .None
+        }
+    std.json.encode(DiscordPostMessageWire {
+        content: reply.text.clone(),
+        message_reference: msg_ref,
+    })
+}
+
+/// Encodes a Discord approval card with an ActionRow containing Approve and Deny buttons.
+pub fn encode_discord_approval_card(card: ApprovalCard) -> str {
+    let content: str = "**Permission requested** for lane `${card.lane_id}`\n**Tool**: ${card.tool_summary}\n${card.detail}"
+    let msg_ref: Option<DiscordMessageRefWire> =
+        if !card.thread_id.is_empty() && card.thread_id != card.channel_id {
+            .Some(DiscordMessageRefWire {
+                message_id: card.thread_id.clone(),
+                fail_if_not_exists: false,
+            })
+        } else {
+            .None
+        }
+    let approve_btn = DiscordButtonWire {
+        kind: 2u64,
+        style: 3u64,
+        label: "Approve",
+        custom_id: encode_approval_action_id(card.request_id, true),
+    }
+    let deny_btn = DiscordButtonWire {
+        kind: 2u64,
+        style: 4u64,
+        label: "Deny",
+        custom_id: encode_approval_action_id(card.request_id, false),
+    }
+    let row = DiscordActionRowWire {
+        kind: 1u64,
+        components: [approve_btn, deny_btn],
+    }
+    std.json.encode(DiscordApprovalMessageWire {
+        content,
+        message_reference: msg_ref,
+        components: [row],
+    })
+}
+
+/// Encodes a Discord Interaction callback payload (`type: 4` with text or `type: 6` deferred update).
+pub fn encode_discord_interaction_ack(text: str) -> str {
+    if text.is_empty() {
+        std.json.encode(DiscordInteractionAckWire {
+            kind: 6u64,
+            data: .None,
+        })
+    } else {
+        std.json.encode(DiscordInteractionAckWire {
+            kind: 4u64,
+            data: .Some(DiscordInteractionDataWire { content: text.clone() }),
+        })
+    }
+}
+
+// --- Pure Discord Gateway wire parser ---
+
+priv fn discord_mentions_bot(data: std.json.Value, bot_user_id: str, content: str) -> bool {
+    if bot_user_id.is_empty() {
+        return false
+    }
+    if content.contains("<@${bot_user_id}>") || content.contains("<@!${bot_user_id}>") {
+        return true
+    }
+    if data.get_view("mentions") is .Some(mentions) {
+        let count: u64 = mentions.len()
+        for i: u64 in 0u64..count {
+            if mentions.at_view(i) is .Some(entry) {
+                if json_field_str(entry, "id") == bot_user_id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_discord_message_create(
+    seq: Option<u64>,
+    data: std.json.Value,
+    bot_user_id: str,
+) -> DiscordFrame {
+    let .Some(author) = data.get_view("author") else {
+        return DiscordFrame.Ignored {
+            op: DISCORD_OP_DISPATCH,
+            seq,
+            event_type: "MESSAGE_CREATE",
+            reason: "missing_author",
+        }
+    }
+    let author_bot: bool = json_field_bool(author, "bot") ?? false
+    let user_id: str = json_field_str(author, "id")
+    if author_bot || user_id.is_empty() || (!bot_user_id.is_empty() && user_id == bot_user_id) {
+        return DiscordFrame.Ignored {
+            op: DISCORD_OP_DISPATCH,
+            seq,
+            event_type: "MESSAGE_CREATE",
+            reason: "bot_self",
+        }
+    }
+    let message_id: str = json_field_str(data, "id")
+    let channel_id: str = json_field_str(data, "channel_id")
+    let text: str = json_field_str(data, "content")
+    let guild_id: str = json_field_str(data, "guild_id")
+    let is_dm: bool = guild_id.is_empty()
+    let thread_id: str = if data.get_view("thread") is .Some(th) {
+        let tid: str = json_field_str(th, "id")
+        if !tid.is_empty() { tid } else { "" }
+    } else if data.get_view("message_reference") is .Some(mr) {
+        json_field_str(mr, "message_id")
+    } else {
+        let ch_type: u64 = json_field_u64(data, "channel_type") ?? 0u64
+        if ch_type == 10u64 || ch_type == 11u64 || ch_type == 12u64 {
+            channel_id.clone()
+        } else {
+            ""
+        }
+    }
+    let is_mention: bool = discord_mentions_bot(data, bot_user_id, text)
+    let event_id: str = if !message_id.is_empty() {
+        "discord:${message_id}"
+    } else if seq is .Some(s) {
+        "discord:seq:${s}"
+    } else {
+        ""
+    }
+    DiscordFrame.Dispatch {
+        seq,
+        event: InboundEvent.Message {
+            event_id,
+            platform: Platform.Discord,
+            channel_id,
+            thread_id,
+            message_id,
+            user_id,
+            text,
+            is_mention,
+            is_dm,
+        },
+    }
+}
+
+priv fn parse_discord_interaction_create(
+    seq: Option<u64>,
+    data: std.json.Value,
+    bot_user_id: str,
+) -> DiscordFrame {
+    let interaction_type: u64 = json_field_u64(data, "type") ?? 0u64
+    if interaction_type != 3u64 {
+        return DiscordFrame.Ignored {
+            op: DISCORD_OP_DISPATCH,
+            seq,
+            event_type: "INTERACTION_CREATE",
+            reason: "unsupported_interaction_type:${interaction_type}",
+        }
+    }
+    let interaction_id: str = json_field_str(data, "id")
+    let interaction_token: str = json_field_str(data, "token")
+    let channel_id: str = json_field_str(data, "channel_id")
+    let user_id: str = if data.get_view("member") is .Some(member) {
+        if member.get_view("user") is .Some(u) {
+            json_field_str(u, "id")
+        } else {
+            ""
+        }
+    } else if data.get_view("user") is .Some(u) {
+        json_field_str(u, "id")
+    } else {
+        ""
+    }
+    if user_id.is_empty() || (!bot_user_id.is_empty() && user_id == bot_user_id) {
+        return DiscordFrame.Ignored {
+            op: DISCORD_OP_DISPATCH,
+            seq,
+            event_type: "INTERACTION_CREATE",
+            reason: "bot_self",
+        }
+    }
+    let .Some(comp_data) = data.get_view("data") else {
+        return DiscordFrame.Ignored {
+            op: DISCORD_OP_DISPATCH,
+            seq,
+            event_type: "INTERACTION_CREATE",
+            reason: "missing_component_data",
+        }
+    }
+    let custom_id: str = json_field_str(comp_data, "custom_id")
+    let .Some(parsed_action) = parse_approval_action_id(custom_id) else {
+        return DiscordFrame.Ignored {
+            op: DISCORD_OP_DISPATCH,
+            seq,
+            event_type: "INTERACTION_CREATE",
+            reason: "unrecognized_custom_id:${custom_id}",
+        }
+    }
+    let thread_id: str = if data.get_view("message") is .Some(msg) {
+        json_field_str(msg, "id")
+    } else {
+        ""
+    }
+    let event_id: str = if !interaction_id.is_empty() {
+        "discord_interaction:${interaction_id}"
+    } else if seq is .Some(s) {
+        "discord_interaction:seq:${s}"
+    } else {
+        "discord_interaction:${parsed_action.request_id}:${user_id}"
+    }
+    DiscordFrame.Dispatch {
+        seq,
+        event: InboundEvent.ApprovalAction {
+            event_id,
+            platform: Platform.Discord,
+            channel_id,
+            thread_id,
+            user_id,
+            request_id: parsed_action.request_id,
+            approved: parsed_action.approved,
+            interaction_id,
+            interaction_token,
+        },
+    }
+}
+
+/// Pure Discord Gateway v10 wire parser.
+pub fn parse_discord_payload(
+    raw_json: str,
+    bot_user_id: str,
+) -> DiscordFrame fails { ChannelError } {
+    let root: std.json.Value = parse_json_value(raw_json)?
+    let .Some(op) = json_field_u64(root, "op") else {
+        fail ChannelError.Parse { detail: "discord payload missing numeric op" }
+    }
+    let seq: Option<u64> = json_field_u64(root, "s")
+    let event_type: str = json_field_str(root, "t")
+
+    if op == DISCORD_OP_HELLO {
+        let .Some(data) = root.get_view("d") else {
+            fail ChannelError.Parse { detail: "discord hello missing d" }
+        }
+        let .Some(interval) = json_field_u64(data, "heartbeat_interval") else {
+            fail ChannelError.Parse { detail: "discord hello missing heartbeat_interval" }
+        }
+        return DiscordFrame.Hello { heartbeat_interval_ms: interval }
+    }
+    if op == DISCORD_OP_HEARTBEAT_ACK {
+        return DiscordFrame.HeartbeatAck
+    }
+    if op == DISCORD_OP_HEARTBEAT {
+        return DiscordFrame.HeartbeatRequest
+    }
+    if op == DISCORD_OP_RECONNECT {
+        return DiscordFrame.Reconnect
+    }
+    if op == DISCORD_OP_INVALID_SESSION {
+        let resumable: bool = json_field_bool(root, "d") ?? false
+        return DiscordFrame.InvalidSession { resumable }
+    }
+    if op == DISCORD_OP_DISPATCH {
+        let .Some(data) = root.get_view("d") else {
+            return DiscordFrame.Ignored {
+                op,
+                seq,
+                event_type,
+                reason: "missing_dispatch_data",
+            }
+        }
+        if event_type == "READY" {
+            let session_id: str = json_field_str(data, "session_id")
+            let resume_gateway_url: str = json_field_str(data, "resume_gateway_url")
+            let ready_bot_id: str = if data.get_view("user") is .Some(u) {
+                json_field_str(u, "id")
+            } else {
+                ""
+            }
+            return DiscordFrame.Ready {
+                seq,
+                session_id,
+                resume_gateway_url,
+                bot_user_id: ready_bot_id,
+            }
+        }
+        if event_type == "MESSAGE_CREATE" {
+            return parse_discord_message_create(seq, data, bot_user_id)
+        }
+        if event_type == "INTERACTION_CREATE" {
+            return parse_discord_interaction_create(seq, data, bot_user_id)
+        }
+        return DiscordFrame.Ignored {
+            op,
+            seq,
+            event_type,
+            reason: "unhandled_dispatch_event",
+        }
+    }
+    DiscordFrame.Ignored {
+        op,
+        seq,
+        event_type,
+        reason: "unhandled_opcode",
+    }
+}
+
+// --- Discord REST v10 HTTPS methods ---
+
+priv fn discord_execute_json(
+    req: http.ClientRequest,
+) -> Option<std.json.Value> needs { http.Client } fails { ChannelError } {
+    let resp: http.ClientResponse = try {
+        let raw_resp: http.ClientResponse = http.Client.execute(req)?
+        raw_resp.filter_status_ok()?
+    } catch {
+        err => fail map_client_error(err),
+    }
+    let body: str = try {
+        resp.text()?
+    } catch {
+        err => fail map_client_error(err),
+    }
+    if body.trim().is_empty() {
+        return .None
+    }
+    .Some(parse_json_value(body)?)
+}
+
+/// Calls `GET https://discord.com/api/v10/gateway/bot` (or `/gateway` if `bot_token` is empty)
+/// and returns the Gateway WebSocket URL.
+pub fn discord_get_gateway_url(config: DiscordConfig) -> str needs { http.Client } fails { ChannelError } {
+    let req: http.ClientRequest = if config.bot_token.is_empty() {
+        http.ClientRequest.get("${config.api_base}/gateway")
+            .with_timeout(default_http_timeout())
+    } else {
+        let base_req: http.ClientRequest = http.ClientRequest.get("${config.api_base}/gateway/bot")
+            .with_timeout(default_http_timeout())
+        try {
+            base_req.with_header("Authorization", "Bot ${config.bot_token}")?
+        } catch {
+            err => fail map_invalid_header(err),
+        }
+    }
+    let .Some(root) = discord_execute_json(req)? else {
+        fail ChannelError.Parse { detail: "discord gateway response body was empty" }
+    }
+    let url: str = json_field_str(root, "url")
+    if url.is_empty() {
+        fail ChannelError.Parse { detail: "discord gateway response missing url" }
+    }
+    url
+}
+
+/// Posts a text message to `POST /channels/{channel_id}/messages` and returns the created message ID.
+pub fn discord_post_message(
+    config: DiscordConfig,
+    reply: OutboundReply,
+) -> str needs { http.Client } fails { ChannelError } {
+    if config.bot_token.is_empty() {
+        fail ChannelError.InvalidConfig { detail: "discord bot_token is empty" }
+    }
+    let url: str = "${config.api_base}/channels/${reply.channel_id}/messages"
+    let payload: str = encode_discord_post_message(reply)
+    let base_req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(payload)
+        .with_timeout(default_http_timeout())
+    let req: http.ClientRequest = try {
+        base_req
+            .with_header("Authorization", "Bot ${config.bot_token}")?
+            .with_header("Content-Type", DISCORD_JSON_CONTENT_TYPE)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    if discord_execute_json(req)? is .Some(root) {
+        return json_field_str(root, "id")
+    }
+    ""
+}
+
+/// Posts an interactive ActionRow approval card with Approve / Deny buttons and returns the message ID.
+pub fn discord_post_approval_card(
+    config: DiscordConfig,
+    card: ApprovalCard,
+) -> str needs { http.Client } fails { ChannelError } {
+    if config.bot_token.is_empty() {
+        fail ChannelError.InvalidConfig { detail: "discord bot_token is empty" }
+    }
+    let url: str = "${config.api_base}/channels/${card.channel_id}/messages"
+    let payload: str = encode_discord_approval_card(card)
+    let base_req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(payload)
+        .with_timeout(default_http_timeout())
+    let req: http.ClientRequest = try {
+        base_req
+            .with_header("Authorization", "Bot ${config.bot_token}")?
+            .with_header("Content-Type", DISCORD_JSON_CONTENT_TYPE)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    if discord_execute_json(req)? is .Some(root) {
+        return json_field_str(root, "id")
+    }
+    ""
+}
+
+/// Triggers the typing indicator on a Discord channel (`POST /channels/{channel_id}/typing`).
+pub fn discord_trigger_typing(
+    config: DiscordConfig,
+    channel_id: str,
+) needs { http.Client } fails { ChannelError } {
+    if config.bot_token.is_empty() {
+        fail ChannelError.InvalidConfig { detail: "discord bot_token is empty" }
+    }
+    let url: str = "${config.api_base}/channels/${channel_id}/typing"
+    let base_req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_timeout(default_http_timeout())
+    let req: http.ClientRequest = try {
+        base_req.with_header("Authorization", "Bot ${config.bot_token}")?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    let _ = discord_execute_json(req)?
+}
+
+/// Acknowledges a Discord button interaction using `config.api_base`.
+pub fn discord_ack_interaction_with_config(
+    config: DiscordConfig,
+    interaction_id: str,
+    interaction_token: str,
+    text: str,
+) needs { http.Client } fails { ChannelError } {
+    if interaction_id.is_empty() || interaction_token.is_empty() {
+        fail ChannelError.InvalidConfig { detail: "discord interaction_id and token are required" }
+    }
+    let url: str = "${config.api_base}/interactions/${interaction_id}/${interaction_token}/callback"
+    let payload: str = encode_discord_interaction_ack(text)
+    let base_req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(payload)
+        .with_timeout(default_http_timeout())
+    let req: http.ClientRequest = try {
+        base_req.with_header("Content-Type", DISCORD_JSON_CONTENT_TYPE)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    let _ = discord_execute_json(req)?
+}
+
+/// Acknowledges a Discord interaction (`POST https://discord.com/api/v10/interactions/{id}/{token}/callback`).
+pub fn discord_ack_interaction(
+    interaction_id: str,
+    interaction_token: str,
+    text: str,
+) needs { http.Client } fails { ChannelError } {
+    let default_cfg: DiscordConfig = DiscordConfig {
+        bot_token: "",
+        bot_user_id: "",
+        api_base: DISCORD_API_BASE,
+    }
+    discord_ack_interaction_with_config(default_cfg, interaction_id, interaction_token, text)?
+}
+
+// --- Discord Gateway v10 WebSocket Runner ---
+
+/// Stateful Discord Gateway v10 runner with Hello/Identify/Resume, Heartbeat,
+/// reconnect backoff, and replay deduplication.
+pub struct DiscordGatewayRunner {
+    pub config: DiscordConfig,
+    pub deduper: EventDeduper,
+    pub ws_dial: http.WsDialConfig,
+    pub last_seq: Option<u64>,
+    pub session_id: str,
+    pub resume_gateway_url: str,
+    pub heartbeat_interval_ms: u64,
+    pub awaiting_heartbeat_ack: bool,
+    pub reconnect_attempts: u64,
+}
+
+/// Creates a new `DiscordGatewayRunner` from `config`.
+pub fn DiscordGatewayRunner.new(config: DiscordConfig) -> DiscordGatewayRunner {
+    let cap: u64 = config.dedupe_capacity
+    DiscordGatewayRunner {
+        config: config.clone(),
+        deduper: EventDeduper.new(cap),
+        ws_dial: http.WsDialConfig { connect_timeout_ms: 10_000u64 },
+        last_seq: .None,
+        session_id: "",
+        resume_gateway_url: "",
+        heartbeat_interval_ms: 0u64,
+        awaiting_heartbeat_ack: false,
+        reconnect_attempts: 0u64,
+    }
+}
+
+/// Configures custom WebSocket dial policy (for example localhost test sockets).
+pub fn DiscordGatewayRunner.with_dial_config(
+    move r: DiscordGatewayRunner,
+    ws_dial: http.WsDialConfig,
+) -> DiscordGatewayRunner {
+    let DiscordGatewayRunner {
+        config,
+        deduper,
+        last_seq,
+        session_id,
+        resume_gateway_url,
+        heartbeat_interval_ms,
+        awaiting_heartbeat_ack,
+        reconnect_attempts,
+        ..
+    } = move r
+    DiscordGatewayRunner {
+        config,
+        deduper,
+        ws_dial,
+        last_seq,
+        session_id,
+        resume_gateway_url,
+        heartbeat_interval_ms,
+        awaiting_heartbeat_ack,
+        reconnect_attempts,
+    }
+}
+
+/// Advances and returns the next exponential reconnect backoff delay in milliseconds.
+pub fn DiscordGatewayRunner.next_backoff_ms(mut r: DiscordGatewayRunner) -> u64 {
+    let delay: u64 = compute_backoff_ms(
+        r.reconnect_attempts,
+        r.config.initial_backoff_ms,
+        r.config.max_backoff_ms,
+    )
+    r.reconnect_attempts += 1u64
+    delay
+}
+
+/// Resets the reconnect backoff counter after a healthy READY handshake.
+pub fn DiscordGatewayRunner.reset_backoff(mut r: DiscordGatewayRunner) {
+    r.reconnect_attempts = 0u64
+}
+
+/// Clears stored Gateway resume state so the next connect performs a fresh Identify.
+pub fn DiscordGatewayRunner.clear_session(mut r: DiscordGatewayRunner) {
+    r.session_id = ""
+    r.resume_gateway_url = ""
+    r.last_seq = .None
+}
+
+/// Pure step function handling one incoming Discord Gateway text frame.
+pub fn DiscordGatewayRunner.handle_text_frame(
+    mut r: DiscordGatewayRunner,
+    raw_json: str,
+) -> DiscordStepOutput fails { ChannelError } {
+    let frame: DiscordFrame = parse_discord_payload(raw_json, r.config.bot_user_id)?
+    let sends: Vec<str> = []
+    match move frame {
+        .Hello { heartbeat_interval_ms } => {
+            r.heartbeat_interval_ms = heartbeat_interval_ms
+            r.awaiting_heartbeat_ack = false
+            if !r.session_id.is_empty() && r.last_seq is .Some(seq) {
+                sends.push(encode_resume(r.config.bot_token, r.session_id, seq))
+            } else {
+                sends.push(encode_identify(r.config.bot_token, r.config.intents))
+            }
+            DiscordStepOutput {
+                send_frames: move sends,
+                event: .None,
+                should_reconnect: false,
+                reset_session: false,
+                hello_received: true,
+            }
+        },
+        .HeartbeatAck => {
+            r.awaiting_heartbeat_ack = false
+            DiscordStepOutput {
+                send_frames: move sends,
+                event: .None,
+                should_reconnect: false,
+                reset_session: false,
+                hello_received: false,
+            }
+        },
+        .HeartbeatRequest => {
+            sends.push(encode_heartbeat(r.last_seq))
+            DiscordStepOutput {
+                send_frames: move sends,
+                event: .None,
+                should_reconnect: false,
+                reset_session: false,
+                hello_received: false,
+            }
+        },
+        .Reconnect => DiscordStepOutput {
+            send_frames: move sends,
+            event: .None,
+            should_reconnect: true,
+            reset_session: false,
+            hello_received: false,
+        },
+        .InvalidSession { resumable } => {
+            if !resumable {
+                r.clear_session()
+            }
+            DiscordStepOutput {
+                send_frames: move sends,
+                event: .None,
+                should_reconnect: true,
+                reset_session: !resumable,
+                hello_received: false,
+            }
+        },
+        .Ready { seq, session_id, resume_gateway_url, bot_user_id } => {
+            if seq is .Some(s) {
+                r.last_seq = .Some(s)
+            }
+            r.session_id = session_id
+            r.resume_gateway_url = resume_gateway_url
+            if r.config.bot_user_id.is_empty() && !bot_user_id.is_empty() {
+                r.config.bot_user_id = bot_user_id
+            }
+            r.reset_backoff()
+            DiscordStepOutput {
+                send_frames: move sends,
+                event: .None,
+                should_reconnect: false,
+                reset_session: false,
+                hello_received: false,
+            }
+        },
+        .Dispatch { seq, event } => {
+            if seq is .Some(s) {
+                r.last_seq = .Some(s)
+            }
+            let fresh: bool = r.deduper.check_and_record(event.event_id())
+            DiscordStepOutput {
+                send_frames: move sends,
+                event: if fresh { .Some(move event) } else { .None },
+                should_reconnect: false,
+                reset_session: false,
+                hello_received: false,
+            }
+        },
+        .Ignored { seq, .. } => {
+            if seq is .Some(s) {
+                r.last_seq = .Some(s)
+            }
+            DiscordStepOutput {
+                send_frames: move sends,
+                event: .None,
+                should_reconnect: false,
+                reset_session: false,
+                hello_received: false,
+            }
+        },
+    }
+}
+
+/// Connects to `gateway_url` (`wss://.../?v=10&encoding=json`) and runs one Gateway session.
+/// Sends Identify/Resume on Op 10 Hello, runs periodic Op 1 Heartbeat on interval, and
+/// delivers deduplicated `InboundEvent`s to `on_event`.
+pub fn DiscordGatewayRunner.run_session(
+    mut r: DiscordGatewayRunner,
+    gateway_url: str,
+    on_event: (InboundEvent) -> bool,
+) -> SessionExit
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let ws_url: str = normalize_discord_gateway_url(gateway_url)
+    let conn_res: Result<http.WsConn, http.WsConnError> = try {
+        http.WsConn.connect(
+            ws_url,
+            [("User-Agent", "vein/0.1")],
+            .None,
+            r.ws_dial,
+        )?
+    }
+    let conn: http.WsConn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(err) => {
+            let mapped: ChannelError = map_ws_error(err)
+            return SessionExit.TransportError {
+                detail: std.text.show<ChannelError>(mapped),
+            }
+        },
+    }
+    let poll_ms: u64 = if r.config.ws_poll_ms == 0u64 { DEFAULT_WS_POLL_MS } else { r.config.ws_poll_ms }
+    let next_hb_ns: u64 = 0u64
+    r.awaiting_heartbeat_ack = false
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        if r.heartbeat_interval_ms > 0u64 && next_hb_ns > 0u64 && now >= next_hb_ns {
+            if r.awaiting_heartbeat_ack {
+                http.WsConn.abort(move conn)
+                return SessionExit.HeartbeatZombie
+            }
+            let hb_json: str = encode_heartbeat(r.last_seq)
+            let hb_dl: u64 = http.read_deadline(now, 2_500u64)
+            let hb_res: Result<(), http.WsConnError> = try {
+                conn.send_text(hb_json, hb_dl)?
+                ()
+            }
+            if hb_res is .Err(hb_err) {
+                http.WsConn.abort(move conn)
+                let mapped: ChannelError = map_ws_error(hb_err)
+                return SessionExit.TransportError {
+                    detail: std.text.show<ChannelError>(mapped),
+                }
+            }
+            r.awaiting_heartbeat_ack = true
+            next_hb_ns = http.read_deadline(now, r.heartbeat_interval_ms)
+        }
+
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), poll_ms)
+        let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            conn.next_event(dl)?
+        }
+        match move ev_res {
+            .Err(err) => {
+                if is_ws_timeout(err) {
+                    continue
+                }
+                http.WsConn.abort(move conn)
+                let mapped: ChannelError = map_ws_error(err)
+                return SessionExit.TransportError {
+                    detail: std.text.show<ChannelError>(mapped),
+                }
+            },
+            .Ok(.None) => {
+                http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                return SessionExit.Closed
+            },
+            .Ok(.Some(http.WsEvent.Closed(_))) => {
+                http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                return SessionExit.Closed
+            },
+            .Ok(.Some(http.WsEvent.Message(http.WsMessage.Text(txt)))) => {
+                let step_res: Result<DiscordStepOutput, ChannelError> = try {
+                    r.handle_text_frame(txt)?
+                }
+                match move step_res {
+                    .Err(_) => continue,
+                    .Ok(step) => {
+                        let DiscordStepOutput {
+                            send_frames,
+                            event,
+                            should_reconnect,
+                            hello_received,
+                            ..
+                        } = move step
+                        if hello_received && r.heartbeat_interval_ms > 0u64 {
+                            next_hb_ns = http.read_deadline(std.sys.Clock.now(), r.heartbeat_interval_ms)
+                        }
+                        for frame_json in send_frames {
+                            let send_dl: u64 = http.read_deadline(std.sys.Clock.now(), 2_500u64)
+                            let send_res: Result<(), http.WsConnError> = try {
+                                conn.send_text(frame_json, send_dl)?
+                                ()
+                            }
+                            if send_res is .Err(send_err) {
+                                http.WsConn.abort(move conn)
+                                let mapped: ChannelError = map_ws_error(send_err)
+                                return SessionExit.TransportError {
+                                    detail: std.text.show<ChannelError>(mapped),
+                                }
+                            }
+                        }
+                        if event is .Some(ev) {
+                            let keep_running: bool = on_event(ev)
+                            if !keep_running {
+                                http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                                return SessionExit.Stopped
+                            }
+                        }
+                        if should_reconnect {
+                            http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                            return SessionExit.ReconnectRequested
+                        }
+                    },
+                }
+            },
+            .Ok(.Some(http.WsEvent.Opened { .. }))
+                | .Ok(.Some(http.WsEvent.Message(http.WsMessage.Binary(_))))
+                | .Ok(.Some(http.WsEvent.Ping(_)))
+                | .Ok(.Some(http.WsEvent.Pong(_))) => continue,
+        }
+    }
+}
+
+/// Runs Discord Gateway continuously with exponential backoff reconnects until `on_event`
+/// returns `false` or `max_reconnects` consecutive reconnects are exhausted (`0` = unlimited).
+pub fn DiscordGatewayRunner.run_with_max_reconnects(
+    mut r: DiscordGatewayRunner,
+    max_reconnects: u64,
+    on_event: (InboundEvent) -> bool,
+) -> SessionExit
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let reconnects: u64 = 0u64
+    loop {
+        let gw_res: Result<str, ChannelError> = if !r.resume_gateway_url.is_empty() {
+            .Ok(r.resume_gateway_url.clone())
+        } else {
+            try {
+                discord_get_gateway_url(r.config)?
+            }
+        }
+        let exit: SessionExit = match move gw_res {
+            .Ok(gw_url) => r.run_session(gw_url, on_event),
+            .Err(err) => SessionExit.TransportError {
+                detail: std.text.show<ChannelError>(err),
+            },
+        }
+        if exit is SessionExit.Stopped {
+            return SessionExit.Stopped
+        }
+        if max_reconnects > 0u64 && reconnects >= max_reconnects {
+            return exit
+        }
+        reconnects += 1u64
+        let backoff_ms: u64 = r.next_backoff_ms()
+        std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
+    }
+}
+
+/// Runs Discord Gateway indefinitely until `on_event` returns `false`.
+pub fn DiscordGatewayRunner.run(
+    mut r: DiscordGatewayRunner,
+    on_event: (InboundEvent) -> bool,
+) -> SessionExit
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    r.run_with_max_reconnects(0u64, on_event)
+}

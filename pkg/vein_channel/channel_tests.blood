@@ -1,0 +1,638 @@
+/// Offline unit tests for `vein_channel`: Slack Socket Mode + Web API codec/stub,
+/// Discord Gateway v10 + REST codec/stub, runner state machines, and EventDeduper.
+namespace vein_channel
+
+priv fn test_slack_cfg() -> SlackConfig {
+    SlackConfig {
+        bot_token: "xoxb-test-bot-token",
+        app_token: "xapp-test-app-token",
+        bot_user_id: "U_BOT_1",
+    }
+}
+
+priv fn test_discord_cfg() -> DiscordConfig {
+    DiscordConfig {
+        bot_token: "discord-test-bot-token",
+        bot_user_id: "999000111",
+    }
+}
+
+priv fn find_header_value(req: http.ClientRequest, target_name: str) -> Option<str> {
+    req.headers.get(target_name)
+}
+
+// ============================================================================
+// Slack Socket Mode & Web API Tests
+// ============================================================================
+
+test "slack envelope hello and disconnect" {
+    let hello_raw: str = "{\"type\":\"hello\",\"num_connections\":2,\"connection_info\":{\"app_id\":\"A123\"}}"
+    let hello_frame: SlackFrame = parse_slack_envelope(hello_raw, "U_BOT_1")?
+    assert hello_frame == SlackFrame.Hello { num_connections: 2u64 }
+
+    let disc_raw: str = "{\"type\":\"disconnect\",\"reason\":\"refresh_requested\"}"
+    let disc_frame: SlackFrame = parse_slack_envelope(disc_raw, "U_BOT_1")?
+    assert disc_frame == SlackFrame.Disconnect { reason: "refresh_requested" }
+}
+
+test "slack envelope events_api app_mention and threaded message" {
+    let mention_raw: str = "{\"envelope_id\":\"env-100\",\"type\":\"events_api\",\"payload\":{\"event_id\":\"Ev01ABC\",\"event\":{\"type\":\"app_mention\",\"user\":\"U_HUMAN_1\",\"channel\":\"C_ENG\",\"ts\":\"1700000001.000100\",\"text\":\"<@U_BOT_1> status check\"}}}"
+    let frame1: SlackFrame = parse_slack_envelope(mention_raw, "U_BOT_1")?
+    assert frame1 == SlackFrame.Event {
+        envelope_id: "env-100",
+        event: InboundEvent.Message {
+            event_id: "Ev01ABC",
+            platform: Platform.Slack,
+            channel_id: "C_ENG",
+            thread_id: "",
+            message_id: "1700000001.000100",
+            user_id: "U_HUMAN_1",
+            text: "<@U_BOT_1> status check",
+            is_mention: true,
+            is_dm: false,
+        },
+    }
+
+    let thread_raw: str = "{\"envelope_id\":\"env-101\",\"type\":\"events_api\",\"payload\":{\"event_id\":\"Ev02DEF\",\"event\":{\"type\":\"message\",\"user\":\"U_HUMAN_2\",\"channel\":\"D_DM_9\",\"channel_type\":\"im\",\"ts\":\"1700000002.000200\",\"thread_ts\":\"1700000001.000100\",\"text\":\"follow up in thread\"}}}"
+    let frame2: SlackFrame = parse_slack_envelope(thread_raw, "U_BOT_1")?
+    assert frame2 == SlackFrame.Event {
+        envelope_id: "env-101",
+        event: InboundEvent.Message {
+            event_id: "Ev02DEF",
+            platform: Platform.Slack,
+            channel_id: "D_DM_9",
+            thread_id: "1700000001.000100",
+            message_id: "1700000002.000200",
+            user_id: "U_HUMAN_2",
+            text: "follow up in thread",
+            is_mention: false,
+            is_dm: true,
+        },
+    }
+}
+
+test "slack envelope ignores bot self-messages and subtypes" {
+    let self_raw: str = "{\"envelope_id\":\"env-200\",\"type\":\"events_api\",\"payload\":{\"event_id\":\"EvSelf\",\"event\":{\"type\":\"message\",\"user\":\"U_BOT_1\",\"channel\":\"C_ENG\",\"ts\":\"1700000010.000100\",\"text\":\"my own reply\"}}}"
+    let self_frame: SlackFrame = parse_slack_envelope(self_raw, "U_BOT_1")?
+    assert self_frame == SlackFrame.Ignored {
+        envelope_id: "env-200",
+        frame_type: "events_api",
+        reason: "bot_self",
+    }
+
+    let bot_id_raw: str = "{\"envelope_id\":\"env-201\",\"type\":\"events_api\",\"payload\":{\"event_id\":\"EvBot\",\"event\":{\"type\":\"message\",\"bot_id\":\"B999\",\"user\":\"U_OTHER\",\"channel\":\"C_ENG\",\"ts\":\"1700000011.000100\",\"text\":\"webhook msg\"}}}"
+    let bot_frame: SlackFrame = parse_slack_envelope(bot_id_raw, "U_BOT_1")?
+    assert bot_frame == SlackFrame.Ignored {
+        envelope_id: "env-201",
+        frame_type: "events_api",
+        reason: "bot_message",
+    }
+
+    let subtype_raw: str = "{\"envelope_id\":\"env-202\",\"type\":\"events_api\",\"payload\":{\"event_id\":\"EvSub\",\"event\":{\"type\":\"message\",\"subtype\":\"message_changed\",\"user\":\"U_HUMAN_1\",\"channel\":\"C_ENG\",\"ts\":\"1700000012.000100\",\"text\":\"edited\"}}}"
+    let subtype_frame: SlackFrame = parse_slack_envelope(subtype_raw, "U_BOT_1")?
+    assert subtype_frame == SlackFrame.Ignored {
+        envelope_id: "env-202",
+        frame_type: "events_api",
+        reason: "message_subtype:message_changed",
+    }
+}
+
+test "slack envelope interactive approve and deny buttons" {
+    let approve_raw: str = "{\"envelope_id\":\"env-300\",\"type\":\"interactive\",\"payload\":{\"type\":\"block_actions\",\"user\":{\"id\":\"U_OWNER\"},\"channel\":{\"id\":\"C_OPS\"},\"container\":{\"thread_ts\":\"1700000050.000001\"},\"actions\":[{\"action_id\":\"vein_approve:req-42\",\"action_ts\":\"1700000055.000009\",\"value\":\"req-42\"}]}}"
+    let approve_frame: SlackFrame = parse_slack_envelope(approve_raw, "U_BOT_1")?
+    assert approve_frame == SlackFrame.Event {
+        envelope_id: "env-300",
+        event: InboundEvent.ApprovalAction {
+            event_id: "slack_action:req-42:1700000055.000009",
+            platform: Platform.Slack,
+            channel_id: "C_OPS",
+            thread_id: "1700000050.000001",
+            user_id: "U_OWNER",
+            request_id: "req-42",
+            approved: true,
+        },
+    }
+
+    let deny_raw: str = "{\"envelope_id\":\"env-301\",\"type\":\"interactive\",\"payload\":{\"type\":\"block_actions\",\"user\":{\"id\":\"U_OWNER\"},\"channel\":{\"id\":\"C_OPS\"},\"message\":{\"ts\":\"1700000060.000002\"},\"actions\":[{\"action_id\":\"vein_deny:req-99\",\"action_ts\":\"1700000065.000007\",\"value\":\"req-99\"}]}}"
+    let deny_frame: SlackFrame = parse_slack_envelope(deny_raw, "U_BOT_1")?
+    assert deny_frame == SlackFrame.Event {
+        envelope_id: "env-301",
+        event: InboundEvent.ApprovalAction {
+            event_id: "slack_action:req-99:1700000065.000007",
+            platform: Platform.Slack,
+            channel_id: "C_OPS",
+            thread_id: "1700000060.000002",
+            user_id: "U_OWNER",
+            request_id: "req-99",
+            approved: false,
+        },
+    }
+}
+
+test "slack ack, post message, and Block Kit approval card encoding" {
+    let ack: str = encode_slack_ack("env-abc-123")
+    assert ack == "{\"envelope_id\":\"env-abc-123\"}"
+
+    let msg_json: str = encode_slack_post_message(OutboundReply {
+        channel_id: "C_ENG",
+        thread_id: "1700000001.000100",
+        text: "Build green",
+    })
+    let msg_val: std.json.Value = parse_json_value(msg_json)?
+    assert json_field_str(msg_val, "channel") == "C_ENG"
+    assert json_field_str(msg_val, "thread_ts") == "1700000001.000100"
+    assert json_field_str(msg_val, "text") == "Build green"
+
+    let card_json: str = encode_slack_approval_card(ApprovalCard {
+        channel_id: "C_OPS",
+        thread_id: "1700000050.000001",
+        request_id: "req-77",
+        lane_id: "lane-auth",
+        tool_summary: "run_command: git push",
+        detail: "Push branch fix/auth to origin",
+    })
+    let card_val: std.json.Value = parse_json_value(card_json)?
+    assert json_field_str(card_val, "channel") == "C_OPS"
+    assert json_field_str(card_val, "thread_ts") == "1700000050.000001"
+    let .Some(blocks) = card_val.get_view("blocks") else {
+        assert false
+        return ()
+    }
+    assert blocks.len() == 2u64
+    let .Some(actions_block) = blocks.at_view(1u64) else {
+        assert false
+        return ()
+    }
+    assert json_field_str(actions_block, "type") == "actions"
+    let .Some(elems) = actions_block.get_view("elements") else {
+        assert false
+        return ()
+    }
+    assert elems.len() == 2u64
+    let .Some(btn0) = elems.at_view(0u64) else {
+        assert false
+        return ()
+    }
+    let .Some(btn1) = elems.at_view(1u64) else {
+        assert false
+        return ()
+    }
+    assert json_field_str(btn0, "action_id") == "vein_approve:req-77"
+    assert json_field_str(btn1, "action_id") == "vein_deny:req-77"
+}
+
+test "slack web api calls enforce utf-8 charset and bearer tokens" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/apps.connections.open" },
+            200u16,
+            "{\"ok\":true,\"url\":\"wss://wss-primary.slack.com/link/?ticket=abc\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/chat.postMessage" },
+            200u16,
+            "{\"ok\":true,\"ts\":\"1700000099.000100\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/reactions.add" },
+            200u16,
+            "{\"ok\":true}",
+        ))
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg: SlackConfig = test_slack_cfg()
+        let wss: str = slack_open_socket_url(cfg)?
+        assert wss == "wss://wss-primary.slack.com/link/?ticket=abc"
+
+        let ts1: str = slack_post_message(cfg, OutboundReply {
+            channel_id: "C_ENG",
+            thread_id: "1700000001.000100",
+            text: "Hello from vein",
+        })?
+        assert ts1 == "1700000099.000100"
+
+        let ts2: str = slack_post_approval_card(cfg, ApprovalCard {
+            channel_id: "C_OPS",
+            thread_id: "1700000050.000001",
+            request_id: "req-88",
+            lane_id: "lane-1",
+            tool_summary: "deploy",
+            detail: "Deploy release",
+        })?
+        assert ts2 == "1700000099.000100"
+
+        slack_add_reaction(cfg, "C_ENG", "1700000001.000100", "eyes")?
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        // Verify app_token on apps.connections.open and bot_token on Web API calls
+        assert find_header_value(reqs[0], "authorization") == .Some("Bearer xapp-test-app-token")
+        assert find_header_value(reqs[1], "authorization") == .Some("Bearer xoxb-test-bot-token")
+        assert find_header_value(reqs[2], "authorization") == .Some("Bearer xoxb-test-bot-token")
+        assert find_header_value(reqs[3], "authorization") == .Some("Bearer xoxb-test-bot-token")
+        // Verify charset=utf-8 on every Slack Web API POST
+        for req in reqs {
+            assert find_header_value(req, "content-type") == .Some(SLACK_JSON_CONTENT_TYPE)
+        }
+    }
+}
+
+test "slack runner deduplicates reconnect replay while still ACKing" {
+    let runner: SlackSocketRunner = SlackSocketRunner.new(test_slack_cfg())
+    let hello: SlackStepOutput = runner.handle_text_frame("{\"type\":\"hello\",\"num_connections\":1}")?
+    assert hello.ack_json == .None
+    assert hello.event == .None
+    assert !hello.should_reconnect
+
+    let raw1: str = "{\"envelope_id\":\"env-first\",\"type\":\"events_api\",\"payload\":{\"event_id\":\"EvDUP1\",\"event\":{\"type\":\"app_mention\",\"user\":\"U_HUMAN\",\"channel\":\"C1\",\"ts\":\"1700000100.000001\",\"text\":\"<@U_BOT_1> ping\"}}}"
+    let step1: SlackStepOutput = runner.handle_text_frame(raw1)?
+    assert step1.ack_json == .Some("{\"envelope_id\":\"env-first\"}")
+    assert step1.event.is_some()
+    assert !step1.should_reconnect
+
+    // Same underlying event_id replayed with a brand new envelope_id after reconnect
+    let raw2: str = "{\"envelope_id\":\"env-replayed\",\"type\":\"events_api\",\"payload\":{\"event_id\":\"EvDUP1\",\"event\":{\"type\":\"app_mention\",\"user\":\"U_HUMAN\",\"channel\":\"C1\",\"ts\":\"1700000100.000001\",\"text\":\"<@U_BOT_1> ping\"}}}"
+    let step2: SlackStepOutput = runner.handle_text_frame(raw2)?
+    assert step2.ack_json == .Some("{\"envelope_id\":\"env-replayed\"}")
+    assert step2.event == .None
+    assert !step2.should_reconnect
+
+    let disc: SlackStepOutput = runner.handle_text_frame("{\"type\":\"disconnect\",\"reason\":\"warning\"}")?
+    assert disc.should_reconnect
+    assert runner.next_backoff_ms() == 1_000u64
+    assert runner.next_backoff_ms() == 2_000u64
+}
+
+// ============================================================================
+// Discord Gateway v10 & REST Tests
+// ============================================================================
+
+test "discord gateway hello, heartbeat ack, reconnect, invalid session, and ready" {
+    let hello_raw: str = "{\"op\":10,\"s\":null,\"t\":null,\"d\":{\"heartbeat_interval\":41250}}"
+    assert parse_discord_payload(hello_raw, "999000111")? == DiscordFrame.Hello {
+        heartbeat_interval_ms: 41_250u64,
+    }
+
+    let ack_raw: str = "{\"op\":11,\"s\":null,\"t\":null,\"d\":null}"
+    assert parse_discord_payload(ack_raw, "999000111")? == DiscordFrame.HeartbeatAck
+
+    let req_hb_raw: str = "{\"op\":1,\"s\":null,\"t\":null,\"d\":null}"
+    assert parse_discord_payload(req_hb_raw, "999000111")? == DiscordFrame.HeartbeatRequest
+
+    let reconnect_raw: str = "{\"op\":7,\"s\":null,\"t\":null,\"d\":null}"
+    assert parse_discord_payload(reconnect_raw, "999000111")? == DiscordFrame.Reconnect
+
+    let invalid_raw: str = "{\"op\":9,\"s\":null,\"t\":null,\"d\":true}"
+    assert parse_discord_payload(invalid_raw, "999000111")? == DiscordFrame.InvalidSession {
+        resumable: true,
+    }
+
+    let ready_raw: str = "{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-xyz\",\"resume_gateway_url\":\"wss://us-east1.discord.gg\",\"user\":{\"id\":\"999000111\"}}}"
+    assert parse_discord_payload(ready_raw, "999000111")? == DiscordFrame.Ready {
+        seq: .Some(1u64),
+        session_id: "sess-xyz",
+        resume_gateway_url: "wss://us-east1.discord.gg",
+        bot_user_id: "999000111",
+    }
+}
+
+test "discord message_create mention, thread, and bot-self ignore" {
+    let mention_raw: str = "{\"op\":0,\"s\":12,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"msg-500\",\"channel_id\":\"ch-10\",\"guild_id\":\"guild-1\",\"content\":\"<@999000111> run tests\",\"author\":{\"id\":\"user-7\",\"bot\":false},\"mentions\":[{\"id\":\"999000111\"}]}}"
+    let f1: DiscordFrame = parse_discord_payload(mention_raw, "999000111")?
+    assert f1 == DiscordFrame.Dispatch {
+        seq: .Some(12u64),
+        event: InboundEvent.Message {
+            event_id: "discord:msg-500",
+            platform: Platform.Discord,
+            channel_id: "ch-10",
+            thread_id: "",
+            message_id: "msg-500",
+            user_id: "user-7",
+            text: "<@999000111> run tests",
+            is_mention: true,
+            is_dm: false,
+        },
+    }
+
+    let thread_raw: str = "{\"op\":0,\"s\":13,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"msg-501\",\"channel_id\":\"th-88\",\"channel_type\":11,\"guild_id\":\"guild-1\",\"content\":\"inside thread\",\"author\":{\"id\":\"user-7\",\"bot\":false}}}"
+    let f2: DiscordFrame = parse_discord_payload(thread_raw, "999000111")?
+    assert f2 == DiscordFrame.Dispatch {
+        seq: .Some(13u64),
+        event: InboundEvent.Message {
+            event_id: "discord:msg-501",
+            platform: Platform.Discord,
+            channel_id: "th-88",
+            thread_id: "th-88",
+            message_id: "msg-501",
+            user_id: "user-7",
+            text: "inside thread",
+            is_mention: false,
+            is_dm: false,
+        },
+    }
+
+    let bot_raw: str = "{\"op\":0,\"s\":14,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"msg-502\",\"channel_id\":\"ch-10\",\"guild_id\":\"guild-1\",\"content\":\"bot echo\",\"author\":{\"id\":\"999000111\",\"bot\":true}}}"
+    let f3: DiscordFrame = parse_discord_payload(bot_raw, "999000111")?
+    assert f3 == DiscordFrame.Ignored {
+        op: DISCORD_OP_DISPATCH,
+        seq: .Some(14u64),
+        event_type: "MESSAGE_CREATE",
+        reason: "bot_self",
+    }
+}
+
+test "discord interaction_create approve and deny buttons" {
+    let approve_raw: str = "{\"op\":0,\"s\":20,\"t\":\"INTERACTION_CREATE\",\"d\":{\"id\":\"int-1\",\"token\":\"tok-approve\",\"type\":3,\"channel_id\":\"ch-ops\",\"message\":{\"id\":\"msg-card-1\"},\"member\":{\"user\":{\"id\":\"owner-1\"}},\"data\":{\"component_type\":2,\"custom_id\":\"vein_approve:req-505\"}}}"
+    let f1: DiscordFrame = parse_discord_payload(approve_raw, "999000111")?
+    assert f1 == DiscordFrame.Dispatch {
+        seq: .Some(20u64),
+        event: InboundEvent.ApprovalAction {
+            event_id: "discord_interaction:int-1",
+            platform: Platform.Discord,
+            channel_id: "ch-ops",
+            thread_id: "msg-card-1",
+            user_id: "owner-1",
+            request_id: "req-505",
+            approved: true,
+            interaction_id: "int-1",
+            interaction_token: "tok-approve",
+        },
+    }
+
+    let deny_raw: str = "{\"op\":0,\"s\":21,\"t\":\"INTERACTION_CREATE\",\"d\":{\"id\":\"int-2\",\"token\":\"tok-deny\",\"type\":3,\"channel_id\":\"ch-dm\",\"message\":{\"id\":\"msg-card-2\"},\"user\":{\"id\":\"owner-2\"},\"data\":{\"component_type\":2,\"custom_id\":\"vein_deny:req-506\"}}}"
+    let f2: DiscordFrame = parse_discord_payload(deny_raw, "999000111")?
+    assert f2 == DiscordFrame.Dispatch {
+        seq: .Some(21u64),
+        event: InboundEvent.ApprovalAction {
+            event_id: "discord_interaction:int-2",
+            platform: Platform.Discord,
+            channel_id: "ch-dm",
+            thread_id: "msg-card-2",
+            user_id: "owner-2",
+            request_id: "req-506",
+            approved: false,
+            interaction_id: "int-2",
+            interaction_token: "tok-deny",
+        },
+    }
+}
+
+test "discord identify, heartbeat, resume, and approval card encoding" {
+    let ident_json: str = encode_identify("my-secret-token", DISCORD_DEFAULT_INTENTS)
+    let ident_val: std.json.Value = parse_json_value(ident_json)?
+    assert json_field_u64(ident_val, "op") == .Some(2u64)
+    let .Some(ident_d) = ident_val.get_view("d") else {
+        assert false
+        return ()
+    }
+    assert json_field_str(ident_d, "token") == "my-secret-token"
+    assert json_field_u64(ident_d, "intents") == .Some(DISCORD_DEFAULT_INTENTS)
+
+    let hb_null: str = encode_heartbeat(.None)
+    assert hb_null == "{\"op\":1,\"d\":null}"
+    let hb_seq: str = encode_heartbeat(.Some(42u64))
+    assert hb_seq == "{\"op\":1,\"d\":42}"
+
+    assert normalize_discord_gateway_url("wss://gateway.discord.gg") == "wss://gateway.discord.gg/?v=10&encoding=json"
+    assert normalize_discord_gateway_url("wss://gateway.discord.gg/?v=10&encoding=json") == "wss://gateway.discord.gg/?v=10&encoding=json"
+
+    let card_json: str = encode_discord_approval_card(ApprovalCard {
+        channel_id: "ch-ops",
+        thread_id: "msg-parent",
+        request_id: "req-10",
+        lane_id: "lane-db",
+        tool_summary: "migrate",
+        detail: "Apply schema v2",
+    })
+    let card_val: std.json.Value = parse_json_value(card_json)?
+    let .Some(comps) = card_val.get_view("components") else {
+        assert false
+        return ()
+    }
+    assert comps.len() == 1u64
+    let .Some(row) = comps.at_view(0u64) else {
+        assert false
+        return ()
+    }
+    assert json_field_u64(row, "type") == .Some(1u64)
+    let .Some(btns) = row.get_view("components") else {
+        assert false
+        return ()
+    }
+    assert btns.len() == 2u64
+    let .Some(b0) = btns.at_view(0u64) else {
+        assert false
+        return ()
+    }
+    let .Some(b1) = btns.at_view(1u64) else {
+        assert false
+        return ()
+    }
+    assert json_field_str(b0, "custom_id") == "vein_approve:req-10"
+    assert json_field_str(b1, "custom_id") == "vein_deny:req-10"
+}
+
+test "discord rest api calls and gateway runner state machine" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/v10/gateway/bot" },
+            200u16,
+            "{\"url\":\"wss://gateway.discord.gg\",\"shards\":1}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/v10/channels/ch-10/messages" },
+            200u16,
+            "{\"id\":\"created-msg-1\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/v10/channels/ch-10/typing" },
+            204u16,
+            "",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/v10/interactions/int-1/tok-1/callback" },
+            204u16,
+            "",
+        ))
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg: DiscordConfig = test_discord_cfg()
+        let gw: str = discord_get_gateway_url(cfg)?
+        assert gw == "wss://gateway.discord.gg"
+
+        let mid1: str = discord_post_message(cfg, OutboundReply {
+            channel_id: "ch-10",
+            thread_id: "msg-parent",
+            text: "Reply text",
+        })?
+        assert mid1 == "created-msg-1"
+
+        let mid2: str = discord_post_approval_card(cfg, ApprovalCard {
+            channel_id: "ch-10",
+            thread_id: "ch-10",
+            request_id: "req-11",
+            lane_id: "lane-ui",
+            tool_summary: "build",
+            detail: "Build release",
+        })?
+        assert mid2 == "created-msg-1"
+
+        discord_trigger_typing(cfg, "ch-10")?
+        discord_ack_interaction("int-1", "tok-1", "Approved")?
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5u64
+        assert find_header_value(reqs[0], "authorization") == .Some("Bot discord-test-bot-token")
+        assert find_header_value(reqs[1], "authorization") == .Some("Bot discord-test-bot-token")
+        assert find_header_value(reqs[2], "authorization") == .Some("Bot discord-test-bot-token")
+        assert find_header_value(reqs[3], "authorization") == .Some("Bot discord-test-bot-token")
+    }
+
+    // Verify runner Hello -> Identify -> Ready -> Dispatch -> Resume on reconnect
+    let runner: DiscordGatewayRunner = DiscordGatewayRunner.new(test_discord_cfg())
+    let s1: DiscordStepOutput = runner.handle_text_frame("{\"op\":10,\"d\":{\"heartbeat_interval\":41250}}")?
+    assert s1.hello_received
+    assert runner.heartbeat_interval_ms == 41_250u64
+    assert s1.send_frames.len() == 1u64
+    assert s1.send_frames[0].contains("\"op\":2")
+
+    let s2: DiscordStepOutput = runner.handle_text_frame("{\"op\":0,\"s\":1,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-1\",\"resume_gateway_url\":\"wss://resume.discord.gg\",\"user\":{\"id\":\"999000111\"}}}")?
+    assert !s2.should_reconnect
+    assert runner.session_id == "sess-1"
+    assert runner.last_seq == .Some(1u64)
+
+    let msg_payload: str = "{\"op\":0,\"s\":2,\"t\":\"MESSAGE_CREATE\",\"d\":{\"id\":\"m-dup\",\"channel_id\":\"ch-1\",\"guild_id\":\"g-1\",\"content\":\"hi\",\"author\":{\"id\":\"u-1\",\"bot\":false}}}"
+    let s3: DiscordStepOutput = runner.handle_text_frame(msg_payload)?
+    assert s3.event.is_some()
+    assert runner.last_seq == .Some(2u64)
+
+    // Reconnect triggers Op 6 Resume on next Hello and deduplicates replayed message
+    let s4: DiscordStepOutput = runner.handle_text_frame("{\"op\":7,\"d\":null}")?
+    assert s4.should_reconnect
+    let s5: DiscordStepOutput = runner.handle_text_frame("{\"op\":10,\"d\":{\"heartbeat_interval\":41250}}")?
+    assert s5.send_frames.len() == 1u64
+    assert s5.send_frames[0].contains("\"op\":6")
+    let s6: DiscordStepOutput = runner.handle_text_frame(msg_payload)?
+    assert s6.event == .None
+}
+
+// ============================================================================
+// EventDeduper Reconnect Replay & Bounded Eviction Tests
+// ============================================================================
+
+test "event deduper blocks 100 replayed events with 0 duplicates and enforces bounded eviction" {
+    let deduper: EventDeduper = EventDeduper.new(100u64)
+    let accepted_first: u64 = 0u64
+    for i: u64 in 0u64..100u64 {
+        if deduper.check_and_record("evt-${i}") {
+            accepted_first += 1u64
+        }
+    }
+    assert accepted_first == 100u64
+    assert deduper.len() == 100u64
+
+    // Simulate reconnect replay of all 100 events: 0 duplicates allowed
+    let accepted_replay: u64 = 0u64
+    for i: u64 in 0u64..100u64 {
+        if deduper.check_and_record("evt-${i}") {
+            accepted_replay += 1u64
+        }
+    }
+    assert accepted_replay == 0u64
+    assert deduper.len() == 100u64
+
+    // Push 25 more events to verify bounded memory (still 100 entries) and FIFO eviction of evt-0..evt-24
+    for i: u64 in 100u64..125u64 {
+        assert deduper.check_and_record("evt-${i}")
+    }
+    assert deduper.len() == 100u64
+    assert !deduper.contains("evt-0")
+    assert !deduper.contains("evt-24")
+    assert deduper.contains("evt-25")
+    assert deduper.contains("evt-124")
+
+    // Evicted evt-0 can be accepted again while evt-25 is still rejected
+    assert !deduper.check_and_record("evt-25")
+    assert deduper.check_and_record("evt-0")
+    assert deduper.len() == 100u64
+
+    deduper.clear()
+    assert deduper.len() == 0u64
+    assert !deduper.contains("evt-0")
+}
+
+test "slack api refusal, idempotent already_reacted, and approval action parsing" {
+    assert parse_approval_action_id(encode_approval_action_id("r-1", true)) == .Some(ParsedApprovalAction {
+        request_id: "r-1",
+        approved: true,
+    })
+    assert parse_approval_action_id(encode_approval_action_id("r-2", false)) == .Some(ParsedApprovalAction {
+        request_id: "r-2",
+        approved: false,
+    })
+    assert parse_approval_action_id("vein_approve:") == .None
+    assert parse_approval_action_id("vein_deny:") == .None
+    assert parse_approval_action_id("other_btn:r-1") == .None
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/chat.postMessage" },
+            200u16,
+            "{\"ok\":false,\"error\":\"channel_not_found\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/reactions.add" },
+            200u16,
+            "{\"ok\":false,\"error\":\"already_reacted\"}",
+        ))
+
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg: SlackConfig = test_slack_cfg()
+        let post_res: Result<str, ChannelError> = try {
+            slack_post_message(cfg, OutboundReply {
+                channel_id: "C_BAD",
+                thread_id: "",
+                text: "fail",
+            })?
+        }
+        assert post_res == .Err(ChannelError.ApiRefused {
+            platform: Platform.Slack,
+            code: "channel_not_found",
+            detail: "slack api returned ok=false: channel_not_found",
+        })
+        // already_reacted is treated as idempotent success
+        slack_add_reaction(cfg, "C_ENG", "1700000001.000100", "eyes")?
+    }
+}
+
+test "discord invalid session resets resume state and op1 heartbeat replies immediately" {
+    let runner: DiscordGatewayRunner = DiscordGatewayRunner.new(test_discord_cfg())
+    let _ = runner.handle_text_frame("{\"op\":0,\"s\":9,\"t\":\"READY\",\"d\":{\"session_id\":\"sess-old\",\"resume_gateway_url\":\"wss://old.discord.gg\",\"user\":{\"id\":\"999000111\"}}}")?
+    assert runner.session_id == "sess-old"
+    assert runner.last_seq == .Some(9u64)
+
+    // Server Op 1 HeartbeatRequest returns immediate Op 1 Heartbeat with seq=9
+    let hb_step: DiscordStepOutput = runner.handle_text_frame("{\"op\":1,\"d\":null}")?
+    assert hb_step.send_frames.len() == 1u64
+    assert hb_step.send_frames[0] == "{\"op\":1,\"d\":9}"
+
+    // Non-resumable InvalidSession clears resume state so next Hello sends Op 2 Identify
+    let inv_step: DiscordStepOutput = runner.handle_text_frame("{\"op\":9,\"d\":false}")?
+    assert inv_step.should_reconnect
+    assert inv_step.reset_session
+    assert runner.session_id.is_empty()
+    assert runner.last_seq == .None
+
+    let hello_step: DiscordStepOutput = runner.handle_text_frame("{\"op\":10,\"d\":{\"heartbeat_interval\":41250}}")?
+    assert hello_step.send_frames.len() == 1u64
+    assert hello_step.send_frames[0].contains("\"op\":2")
+}

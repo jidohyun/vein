@@ -1,0 +1,205 @@
+namespace vein_hooks
+
+test "verify_done passes on exit 0 with scrubbed env, cwd, and JSON stdin" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-hooks-vd-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let script_path: str = dir.join("verify_pass.sh")?
+        std.sys.write_text(
+            script_path,
+            "#!/bin/sh\nbody=$$(cat)\nprintf 'hook=%s|cert=%s|cdir=%s|nodeca=%s|cwd=%s|in=%s' \"$$VEIN_HOOK\" \"$$SSL_CERT_FILE\" \"$$SSL_CERT_DIR\" \"$$NODE_EXTRA_CA_CERTS\" \"$$(pwd)\" \"$$body\"\nexit 0\n",
+        )?
+
+        let req: VerifyDoneRequest = VerifyDoneRequest {
+            lane_id: "lane-alpha",
+            summary: "all tests green",
+            cwd: dir.path(),
+            artifacts: ["report.md"],
+        }
+        let outcome: VerifyDoneOutcome = run_verify_done(["/bin/sh", script_path], dir.path(), req, 5_000u64)
+        match outcome {
+            VerifyDoneOutcome.Passed { stdout } => {
+                assert stdout.contains("hook=verify_done")
+                assert stdout.contains("cert=|cdir=|nodeca=|")
+                assert stdout.contains("lane-alpha")
+                assert stdout.contains("all tests green")
+            },
+            VerifyDoneOutcome.Failed { reason, .. } => {
+                assert false
+            },
+        }
+    }
+}
+
+test "verify_done blocks close 100% on non-zero exit and timeout" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-hooks-vdf-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let fail_script: str = dir.join("verify_fail.sh")?
+        std.sys.write_text(
+            fail_script,
+            "#!/bin/sh\ncat >/dev/null\nprintf 'tests failed: 2 assertions' >&2\nexit 3\n",
+        )?
+
+        let req: VerifyDoneRequest = VerifyDoneRequest {
+            lane_id: "lane-beta",
+            summary: "claimed done",
+            cwd: dir.path(),
+        }
+        let outcome: VerifyDoneOutcome = run_verify_done(["/bin/sh", fail_script], dir.path(), req, 5_000u64)
+        match outcome {
+            VerifyDoneOutcome.Failed { reason, exit_code, stderr } => {
+                assert exit_code == 3i32
+                assert stderr == "tests failed: 2 assertions"
+                assert reason == "tests failed: 2 assertions"
+            },
+            VerifyDoneOutcome.Passed { .. } => {
+                assert false
+            },
+        }
+
+        let slow_script: str = dir.join("verify_slow.sh")?
+        std.sys.write_text(slow_script, "#!/bin/sh\nsleep 5\nexit 0\n")?
+        let req2: VerifyDoneRequest = VerifyDoneRequest {
+            lane_id: "lane-beta",
+            summary: "slow",
+            cwd: dir.path(),
+        }
+        let timed: VerifyDoneOutcome = run_verify_done(["/bin/sh", slow_script], dir.path(), req2, 150u64)
+        assert timed is VerifyDoneOutcome.Failed { .. }
+    }
+}
+
+priv fn sample_perm_req() -> PermissionHookRequest {
+    PermissionHookRequest {
+        lane_id: "lane-1",
+        session_id: "sess-1",
+        tool_call_id: "tc-1",
+        tool_name: "run_command",
+        kind: "execute",
+        title: "git status",
+        locations: ["/tmp/repo"],
+        raw_input_json: "{\"CommandLine\":\"git status\"}",
+        options: [
+            PermissionOptionInfo { option_id: "once", kind: "allow_once", name: "Allow" },
+            PermissionOptionInfo { option_id: "no", kind: "reject_once", name: "Deny" },
+        ],
+    }
+}
+
+test "on_permission supports allow, deny, ask, and fail-closed on errors" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-hooks-perm-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let allow_s: str = dir.join("allow.sh")?
+        let deny_s: str = dir.join("deny.sh")?
+        let ask_s: str = dir.join("ask.sh")?
+        let bad_json_s: str = dir.join("bad_json.sh")?
+        let bad_decision_s: str = dir.join("bad_dec.sh")?
+        let nonzero_s: str = dir.join("nonzero.sh")?
+
+        std.sys.write_text(allow_s, "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"allow\",\"reason\":\"read-only command\"}'\n")?
+        std.sys.write_text(deny_s, "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"deny\",\"reason\":\"destructive rm\"}'\n")?
+        std.sys.write_text(ask_s, "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"ask\",\"reason\":\"needs human review\"}'\n")?
+        std.sys.write_text(bad_json_s, "#!/bin/sh\ncat >/dev/null\nprintf 'not-json'\n")?
+        std.sys.write_text(bad_decision_s, "#!/bin/sh\ncat >/dev/null\nprintf '{\"decision\":\"maybe\"}'\n")?
+        std.sys.write_text(nonzero_s, "#!/bin/sh\ncat >/dev/null\nprintf 'policy crashed' >&2\nexit 1\n")?
+
+        let r_allow: PermissionHookOutcome = run_on_permission(["/bin/sh", allow_s], dir.path(), sample_perm_req(), 5_000u64)
+        assert r_allow == PermissionHookOutcome.Allow { reason: "read-only command" }
+
+        let r_deny: PermissionHookOutcome = run_on_permission(["/bin/sh", deny_s], dir.path(), sample_perm_req(), 5_000u64)
+        assert r_deny == PermissionHookOutcome.Deny { reason: "destructive rm" }
+
+        let r_ask: PermissionHookOutcome = run_on_permission(["/bin/sh", ask_s], dir.path(), sample_perm_req(), 5_000u64)
+        assert r_ask == PermissionHookOutcome.Ask { reason: "needs human review" }
+
+        let r_bad_json: PermissionHookOutcome = run_on_permission(["/bin/sh", bad_json_s], dir.path(), sample_perm_req(), 5_000u64)
+        assert r_bad_json is PermissionHookOutcome.Deny { .. }
+
+        let r_bad_dec: PermissionHookOutcome = run_on_permission(["/bin/sh", bad_decision_s], dir.path(), sample_perm_req(), 5_000u64)
+        assert r_bad_dec is PermissionHookOutcome.Deny { .. }
+
+        let r_nonzero: PermissionHookOutcome = run_on_permission(["/bin/sh", nonzero_s], dir.path(), sample_perm_req(), 5_000u64)
+        match r_nonzero {
+            PermissionHookOutcome.Deny { reason } => {
+                assert reason.contains("policy crashed")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "pre_post transforms via JSON or passthrough and rejects without crashing" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-hooks-pp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let json_xform: str = dir.join("pp_json.sh")?
+        let passthrough: str = dir.join("pp_pass.sh")?
+        let reject_s: str = dir.join("pp_reject.sh")?
+
+        std.sys.write_text(json_xform, "#!/bin/sh\ncat >/dev/null\nprintf '{\"text\":\"[redacted] clean reply\"}'\n")?
+        std.sys.write_text(passthrough, "#!/bin/sh\ncat >/dev/null\nexit 0\n")?
+        std.sys.write_text(reject_s, "#!/bin/sh\ncat >/dev/null\nprintf 'secret token detected' >&2\nexit 2\n")?
+
+        let req1: PrePostRequest = PrePostRequest {
+            channel_id: "C123",
+            thread_id: "1700.01",
+            lane_id: "lane-1",
+            text: "raw reply",
+        }
+        let o1: PrePostOutcome = run_pre_post(["/bin/sh", json_xform], dir.path(), req1, 5_000u64)
+        assert o1 == PrePostOutcome.Allow { text: "[redacted] clean reply", transformed: true }
+
+        let req2: PrePostRequest = PrePostRequest {
+            channel_id: "C123",
+            text: "keep me",
+        }
+        let o2: PrePostOutcome = run_pre_post(["/bin/sh", passthrough], dir.path(), req2, 5_000u64)
+        assert o2 == PrePostOutcome.Allow { text: "keep me", transformed: false }
+
+        let req3: PrePostRequest = PrePostRequest {
+            channel_id: "C123",
+            text: "xoxb-leak",
+        }
+        let o3: PrePostOutcome = run_pre_post(["/bin/sh", reject_s], dir.path(), req3, 5_000u64)
+        assert o3 == PrePostOutcome.Reject { reason: "secret token detected" }
+
+        let plain_s: str = dir.join("pp_plain.sh")?
+        std.sys.write_text(plain_s, "#!/bin/sh\ncat >/dev/null\nprintf 'plain rewritten'\n")?
+        let o4: PrePostOutcome = run_pre_post(["/bin/sh", plain_s], dir.path(), req2, 5_000u64)
+        assert o4 == PrePostOutcome.Allow { text: "plain rewritten", transformed: true }
+    }
+}
+
+test "scrubbed env actively strips SSL_CERT_FILE, SSL_CERT_DIR, and NODE_EXTRA_CA_CERTS" {
+    provide { std.sys.Host } {
+        let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+            .set("SSL_CERT_FILE", "/bad/cert.pem")?
+            .set("SSL_CERT_DIR", "/bad/certs")?
+            .set("NODE_EXTRA_CA_CERTS", "/bad/node.pem")?
+            .set("VEIN_KEEP_ME", "preserved")?
+        provide { std.sys.Env.Overlay(move patch) } {
+            let env_list: Vec<str> = build_scrubbed_env([], [("VEIN_HOOK", "test_scrub")])
+            let saw_keep: bool = false
+            let saw_hook: bool = false
+            for i in 0u64..env_list.len() {
+                assert !env_list[i].starts_with("SSL_CERT_FILE=")
+                assert !env_list[i].starts_with("SSL_CERT_DIR=")
+                assert !env_list[i].starts_with("NODE_EXTRA_CA_CERTS=")
+                if env_list[i] == "VEIN_KEEP_ME=preserved" {
+                    saw_keep = true
+                }
+                if env_list[i] == "VEIN_HOOK=test_scrub" {
+                    saw_hook = true
+                }
+            }
+            assert saw_keep
+            assert saw_hook
+        }
+    }
+}

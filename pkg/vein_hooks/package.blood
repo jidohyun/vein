@@ -1,0 +1,6 @@
+Package {
+    name: "vein_hooks"
+    version: "0.1.0"
+    caps: [.Process, .Clock, .Fs, .Env]
+    test_caps: [.Process, .Clock, .Fs, .Env]
+}

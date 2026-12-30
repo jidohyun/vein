@@ -1,0 +1,346 @@
+namespace vein_core
+
+/// Daemon operational state matching `DaemonStates` in `spec/Vein.tla`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DaemonState {
+    Running,
+    Crashed,
+}
+
+/// Worker lane lifecycle state matching `LaneStates` in `spec/Vein.tla`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LaneState {
+    Unlaunched,
+    Active,
+    Paused,
+    HumanTakeover,
+    DoneClaimed,
+    Closed,
+}
+
+/// Permission gate state matching `PermStates` in `spec/Vein.tla`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PermState {
+    None,
+    Pending,
+    Approved,
+    Denied,
+}
+
+/// Close authorization source matching `CloseAuthStates` in `spec/Vein.tla`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CloseAuth {
+    None,
+    Approved,
+    Timeout,
+}
+
+/// Error raised when a state transition violates a `spec/Vein.tla` precondition.
+@derive(Eq, Show)
+pub struct TransitionError {
+    pub action: str,
+    pub lane_id: Option<str>,
+    pub message: str,
+}
+
+/// Error raised when a state violates one of the 6 `spec/Vein.tla` safety invariants.
+@derive(Eq, Show)
+pub struct InvariantViolation {
+    pub invariant: str,
+    pub lane_id: Option<str>,
+    pub message: str,
+}
+
+/// Non-TLA+ runtime metadata attached to a launched worker lane.
+@derive(Eq, Show, std.Json)
+pub struct LaneMetadata {
+    pub harness: str = "",
+    pub cwd: str = "",
+    pub channel_id: str = "",
+    pub thread_id: str = "",
+    pub permission_profile: str = "",
+    pub model: str = "",
+    pub thought_level: str = "",
+    pub mode: str = "",
+}
+
+/// Per-lane formal state variables plus optional non-TLA+ runtime metadata.
+@derive(Eq, Show, std.Json)
+pub struct LaneRecord {
+    pub state: LaneState = LaneState.Unlaunched,
+    pub active_turn: u64 = 0u64,
+    pub queue: u64 = 0u64,
+    pub perm: PermState = PermState.None,
+    pub exec: bool = false,
+    pub verified: bool = false,
+    pub close_auth: CloseAuth = CloseAuth.None,
+    pub harness: str = "",
+    pub thread_id: str = "",
+    pub channel_id: str = "",
+    pub cwd: str = "",
+    pub session_id: str = "",
+    pub last_reason: str = "",
+    pub last_evidence: str = "",
+    pub permission_profile: str = "",
+    pub model: str = "",
+    pub thought_level: str = "",
+    pub mode: str = "",
+}
+
+/// Complete daemon and worker lane state mirroring `spec/Vein.tla`.
+@derive(Eq, Show)
+pub struct EngineState {
+    pub daemon_state: DaemonState = DaemonState.Running,
+    pub lead_active_turn: u64 = 0u64,
+    pub lead_queue: u64 = 0u64,
+    pub max_queue: u64 = 2u64,
+    pub lanes: Map<str, LaneRecord>,
+    pub seq: u64 = 1u64,
+}
+
+/// All 24 state transition actions from `Next` in `spec/Vein.tla`.
+@derive(Eq, Show)
+pub enum Action {
+    LeadEnqueue,
+    LeadStartTurn,
+    LeadFinishTurn,
+    LaunchLane(str),
+    EnqueueLaneMsg(str),
+    StartLaneTurn(str),
+    FinishLaneTurn(str),
+    RequestPermission(str),
+    ApprovePermission(str),
+    DenyPermission(str),
+    ExecApprovedTool(str),
+    FinishApprovedTool(str),
+    PauseLane(str),
+    ResumeLane(str),
+    HumanTakeover(str),
+    HandBackToDaemon(str),
+    ClaimDone(str),
+    VerifyDonePass(str),
+    VerifyDoneFail(str),
+    ObjectDone(str),
+    ApproveClose(str),
+    ObjectionTimeoutClose(str),
+    DaemonCrash,
+    DaemonRecover,
+}
+
+pub fn DaemonState.as_tla_str(s: DaemonState) -> str {
+    match s {
+        .Running => "Running",
+        .Crashed => "Crashed",
+    }
+}
+
+pub fn DaemonState.from_tla_str(raw: str) -> DaemonState fails { TransitionError } {
+    if raw == "Running" {
+        return DaemonState.Running
+    }
+    if raw == "Crashed" {
+        return DaemonState.Crashed
+    }
+    fail TransitionError {
+        action: "ParseDaemonState",
+        lane_id: .None,
+        message: "unknown daemonState: ${raw}",
+    }
+}
+
+pub fn LaneState.as_tla_str(s: LaneState) -> str {
+    match s {
+        .Unlaunched => "Unlaunched",
+        .Active => "Active",
+        .Paused => "Paused",
+        .HumanTakeover => "HumanTakeover",
+        .DoneClaimed => "DoneClaimed",
+        .Closed => "Closed",
+    }
+}
+
+pub fn LaneState.from_tla_str(raw: str) -> LaneState fails { TransitionError } {
+    if raw == "Unlaunched" { return LaneState.Unlaunched }
+    if raw == "Active" { return LaneState.Active }
+    if raw == "Paused" { return LaneState.Paused }
+    if raw == "HumanTakeover" { return LaneState.HumanTakeover }
+    if raw == "DoneClaimed" { return LaneState.DoneClaimed }
+    if raw == "Closed" { return LaneState.Closed }
+    fail TransitionError {
+        action: "ParseLaneState",
+        lane_id: .None,
+        message: "unknown laneState: ${raw}",
+    }
+}
+
+pub fn PermState.as_tla_str(s: PermState) -> str {
+    match s {
+        .None => "None",
+        .Pending => "Pending",
+        .Approved => "Approved",
+        .Denied => "Denied",
+    }
+}
+
+pub fn PermState.from_tla_str(raw: str) -> PermState fails { TransitionError } {
+    if raw == "None" { return PermState.None }
+    if raw == "Pending" { return PermState.Pending }
+    if raw == "Approved" { return PermState.Approved }
+    if raw == "Denied" { return PermState.Denied }
+    fail TransitionError {
+        action: "ParsePermState",
+        lane_id: .None,
+        message: "unknown lanePerm: ${raw}",
+    }
+}
+
+pub fn CloseAuth.as_tla_str(s: CloseAuth) -> str {
+    match s {
+        .None => "None",
+        .Approved => "Approved",
+        .Timeout => "Timeout",
+    }
+}
+
+pub fn CloseAuth.from_tla_str(raw: str) -> CloseAuth fails { TransitionError } {
+    if raw == "None" { return CloseAuth.None }
+    if raw == "Approved" { return CloseAuth.Approved }
+    if raw == "Timeout" { return CloseAuth.Timeout }
+    fail TransitionError {
+        action: "ParseCloseAuth",
+        lane_id: .None,
+        message: "unknown laneCloseAuth: ${raw}",
+    }
+}
+
+pub fn LaneRecord.unlaunched() -> LaneRecord {
+    LaneRecord {}
+}
+
+pub fn EngineState.init(max_queue: u64, initial_lanes: [str]) -> EngineState {
+    let lanes: Map<str, LaneRecord> = Map.new()
+    for lane_id in initial_lanes {
+        if !lane_id.is_empty() {
+            lanes.insert(lane_id.clone(), LaneRecord.unlaunched())
+        }
+    }
+    EngineState {
+        daemon_state: DaemonState.Running,
+        lead_active_turn: 0u64,
+        lead_queue: 0u64,
+        max_queue,
+        lanes: move lanes,
+        seq: 1u64,
+    }
+}
+
+pub fn EngineState.empty(max_queue: u64) -> EngineState {
+    let empty_lanes: Vec<str> = []
+    EngineState.init(max_queue, empty_lanes)
+}
+
+pub fn EngineState.sorted_lane_ids(state: EngineState) -> Vec<str> {
+    let ids: Vec<str> = Vec.with_capacity(state.lanes.len())
+    for k in state.lanes.keys_view() {
+        ids.push(k.clone())
+    }
+    ids.sort()
+    ids
+}
+
+pub fn Action.name(action: Action) -> str {
+    match action {
+        .LeadEnqueue => "LeadEnqueue",
+        .LeadStartTurn => "LeadStartTurn",
+        .LeadFinishTurn => "LeadFinishTurn",
+        .LaunchLane(_) => "LaunchLane",
+        .EnqueueLaneMsg(_) => "EnqueueLaneMsg",
+        .StartLaneTurn(_) => "StartLaneTurn",
+        .FinishLaneTurn(_) => "FinishLaneTurn",
+        .RequestPermission(_) => "RequestPermission",
+        .ApprovePermission(_) => "ApprovePermission",
+        .DenyPermission(_) => "DenyPermission",
+        .ExecApprovedTool(_) => "ExecApprovedTool",
+        .FinishApprovedTool(_) => "FinishApprovedTool",
+        .PauseLane(_) => "PauseLane",
+        .ResumeLane(_) => "ResumeLane",
+        .HumanTakeover(_) => "HumanTakeover",
+        .HandBackToDaemon(_) => "HandBackToDaemon",
+        .ClaimDone(_) => "ClaimDone",
+        .VerifyDonePass(_) => "VerifyDonePass",
+        .VerifyDoneFail(_) => "VerifyDoneFail",
+        .ObjectDone(_) => "ObjectDone",
+        .ApproveClose(_) => "ApproveClose",
+        .ObjectionTimeoutClose(_) => "ObjectionTimeoutClose",
+        .DaemonCrash => "DaemonCrash",
+        .DaemonRecover => "DaemonRecover",
+    }
+}
+
+pub fn Action.lane_id(action: Action) -> Option<str> {
+    match action {
+        .LeadEnqueue | .LeadStartTurn | .LeadFinishTurn | .DaemonCrash | .DaemonRecover => .None,
+        .LaunchLane(l) => .Some(l.clone()),
+        .EnqueueLaneMsg(l) => .Some(l.clone()),
+        .StartLaneTurn(l) => .Some(l.clone()),
+        .FinishLaneTurn(l) => .Some(l.clone()),
+        .RequestPermission(l) => .Some(l.clone()),
+        .ApprovePermission(l) => .Some(l.clone()),
+        .DenyPermission(l) => .Some(l.clone()),
+        .ExecApprovedTool(l) => .Some(l.clone()),
+        .FinishApprovedTool(l) => .Some(l.clone()),
+        .PauseLane(l) => .Some(l.clone()),
+        .ResumeLane(l) => .Some(l.clone()),
+        .HumanTakeover(l) => .Some(l.clone()),
+        .HandBackToDaemon(l) => .Some(l.clone()),
+        .ClaimDone(l) => .Some(l.clone()),
+        .VerifyDonePass(l) => .Some(l.clone()),
+        .VerifyDoneFail(l) => .Some(l.clone()),
+        .ObjectDone(l) => .Some(l.clone()),
+        .ApproveClose(l) => .Some(l.clone()),
+        .ObjectionTimeoutClose(l) => .Some(l.clone()),
+    }
+}
+
+priv fn require_lane_arg(action_name: str, lane_opt: Option<str>) -> str fails { TransitionError } {
+    match lane_opt {
+        .Some(l) if !l.is_empty() => l.clone(),
+        _ => fail TransitionError {
+            action: action_name.clone(),
+            lane_id: .None,
+            message: "action ${action_name} requires a non-empty lane id",
+        },
+    }
+}
+
+pub fn Action.from_name(action_name: str, lane_opt: Option<str>) -> Action fails { TransitionError } {
+    if action_name == "LeadEnqueue" { return Action.LeadEnqueue }
+    if action_name == "LeadStartTurn" { return Action.LeadStartTurn }
+    if action_name == "LeadFinishTurn" { return Action.LeadFinishTurn }
+    if action_name == "DaemonCrash" { return Action.DaemonCrash }
+    if action_name == "DaemonRecover" { return Action.DaemonRecover }
+    if action_name == "LaunchLane" { return Action.LaunchLane(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "EnqueueLaneMsg" { return Action.EnqueueLaneMsg(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "StartLaneTurn" { return Action.StartLaneTurn(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "FinishLaneTurn" { return Action.FinishLaneTurn(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "RequestPermission" { return Action.RequestPermission(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "ApprovePermission" { return Action.ApprovePermission(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "DenyPermission" { return Action.DenyPermission(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "ExecApprovedTool" { return Action.ExecApprovedTool(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "FinishApprovedTool" { return Action.FinishApprovedTool(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "PauseLane" { return Action.PauseLane(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "ResumeLane" { return Action.ResumeLane(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "HumanTakeover" { return Action.HumanTakeover(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "HandBackToDaemon" { return Action.HandBackToDaemon(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "ClaimDone" { return Action.ClaimDone(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "VerifyDonePass" { return Action.VerifyDonePass(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "VerifyDoneFail" { return Action.VerifyDoneFail(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "ObjectDone" { return Action.ObjectDone(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "ApproveClose" { return Action.ApproveClose(require_lane_arg(action_name, lane_opt)?) }
+    if action_name == "ObjectionTimeoutClose" { return Action.ObjectionTimeoutClose(require_lane_arg(action_name, lane_opt)?) }
+    fail TransitionError {
+        action: action_name.clone(),
+        lane_id: lane_opt.clone(),
+        message: "unknown TLA+ action: ${action_name}",
+    }
+}

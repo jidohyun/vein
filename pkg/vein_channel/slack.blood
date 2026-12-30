@@ -1,0 +1,753 @@
+/// Slack Socket Mode (WSS) and Web API (HTTPS) adapter for `vein_channel`.
+///
+/// Every Slack Web API POST sets `Content-Type: application/json; charset=utf-8`
+/// to avoid Slack's `missing_charset` warning.
+namespace vein_channel
+
+pub const SLACK_API_BASE: str = "https://slack.com/api"
+pub const SLACK_JSON_CONTENT_TYPE: str = "application/json; charset=utf-8"
+
+/// Configuration for Slack Socket Mode and Web API calls.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SlackConfig {
+    pub bot_token: str,
+    pub app_token: str,
+    pub bot_user_id: str,
+    pub api_base: str = "https://slack.com/api",
+    pub ws_poll_ms: u64 = 150u64,
+    pub initial_backoff_ms: u64 = 1_000u64,
+    pub max_backoff_ms: u64 = 30_000u64,
+    pub dedupe_capacity: u64 = 4_096u64,
+}
+
+/// Decoded Slack Socket Mode envelope.
+@derive(std.Eq, std.Show)
+pub enum SlackFrame {
+    Hello {
+        num_connections: u64,
+    },
+    Disconnect {
+        reason: str,
+    },
+    Event {
+        envelope_id: str,
+        event: InboundEvent,
+    },
+    Ignored {
+        envelope_id: str,
+        frame_type: str,
+        reason: str,
+    },
+}
+
+/// Outcome of processing one inbound Slack Socket Mode text frame.
+@derive(std.Eq, std.Show)
+pub struct SlackStepOutput {
+    pub ack_json: Option<str>,
+    pub event: Option<InboundEvent>,
+    pub should_reconnect: bool,
+}
+
+// --- Wire DTOs for JSON encoding ---
+
+@derive(std.Json)
+priv struct SlackAckWire {
+    envelope_id: str,
+}
+
+@derive(std.Json)
+priv struct SlackPostMessageWire {
+    channel: str,
+    @std.Json(omit_empty)
+    thread_ts: str,
+    text: str,
+}
+
+@derive(std.Json)
+priv struct SlackTextObjWire {
+    @std.Json(rename: "type")
+    kind: str,
+    text: str,
+    @std.Json(omit_empty)
+    emoji: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct SlackButtonWire {
+    @std.Json(rename: "type")
+    kind: str,
+    text: SlackTextObjWire,
+    style: str,
+    action_id: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct SlackBlockWire {
+    @std.Json(rename: "type")
+    kind: str,
+    @std.Json(omit_empty)
+    text: Option<SlackTextObjWire> = .None,
+    @std.Json(omit_empty)
+    elements: Vec<SlackButtonWire> = [],
+}
+
+@derive(std.Json)
+priv struct SlackApprovalMessageWire {
+    channel: str,
+    @std.Json(omit_empty)
+    thread_ts: str,
+    text: str,
+    blocks: Vec<SlackBlockWire>,
+}
+
+@derive(std.Json)
+priv struct SlackReactionWire {
+    channel: str,
+    timestamp: str,
+    name: str,
+}
+
+/// Encodes a Slack Socket Mode ACK frame (`{"envelope_id":"..."}`).
+pub fn encode_slack_ack(envelope_id: str) -> str {
+    std.json.encode(SlackAckWire { envelope_id: envelope_id.clone() })
+}
+
+/// Encodes a `chat.postMessage` JSON payload for a text reply.
+pub fn encode_slack_post_message(reply: OutboundReply) -> str {
+    std.json.encode(SlackPostMessageWire {
+        channel: reply.channel_id.clone(),
+        thread_ts: reply.thread_id.clone(),
+        text: reply.text.clone(),
+    })
+}
+
+/// Encodes a `chat.postMessage` Block Kit payload with Approve and Deny buttons.
+pub fn encode_slack_approval_card(card: ApprovalCard) -> str {
+    let summary_text: str = "*Permission requested* for lane `${card.lane_id}`\n*Tool*: ${card.tool_summary}\n${card.detail}"
+    let fallback_text: str = "Permission requested for lane ${card.lane_id}: ${card.tool_summary}"
+    let section_block = SlackBlockWire {
+        kind: "section",
+        text: .Some(SlackTextObjWire {
+            kind: "mrkdwn",
+            text: summary_text,
+        }),
+    }
+    let approve_btn = SlackButtonWire {
+        kind: "button",
+        text: SlackTextObjWire {
+            kind: "plain_text",
+            text: "Approve",
+            emoji: .Some(true),
+        },
+        style: "primary",
+        action_id: encode_approval_action_id(card.request_id, true),
+        value: card.request_id.clone(),
+    }
+    let deny_btn = SlackButtonWire {
+        kind: "button",
+        text: SlackTextObjWire {
+            kind: "plain_text",
+            text: "Deny",
+            emoji: .Some(true),
+        },
+        style: "danger",
+        action_id: encode_approval_action_id(card.request_id, false),
+        value: card.request_id.clone(),
+    }
+    let actions_block = SlackBlockWire {
+        kind: "actions",
+        elements: [approve_btn, deny_btn],
+    }
+    std.json.encode(SlackApprovalMessageWire {
+        channel: card.channel_id.clone(),
+        thread_ts: card.thread_id.clone(),
+        text: fallback_text,
+        blocks: [section_block, actions_block],
+    })
+}
+
+/// Encodes a `reactions.add` JSON payload.
+pub fn encode_slack_reaction(channel: str, ts: str, emoji: str) -> str {
+    std.json.encode(SlackReactionWire {
+        channel: channel.clone(),
+        timestamp: ts.clone(),
+        name: emoji.clone(),
+    })
+}
+
+priv fn parse_slack_events_api(
+    move envelope_id: str,
+    root: std.json.Value,
+    bot_user_id: str,
+) -> SlackFrame {
+    let .Some(payload) = root.get_view("payload") else {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "events_api",
+            reason: "missing_payload",
+        }
+    }
+    let .Some(ev) = payload.get_view("event") else {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "events_api",
+            reason: "missing_event",
+        }
+    }
+    let ev_type: str = json_field_str(ev, "type")
+    if ev_type != "app_mention" && ev_type != "message" {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "events_api",
+            reason: "unsupported_event_type:${ev_type}",
+        }
+    }
+    let subtype: str = json_field_str(ev, "subtype")
+    if !subtype.is_empty() {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "events_api",
+            reason: "message_subtype:${subtype}",
+        }
+    }
+    let bot_id: str = json_field_str(ev, "bot_id")
+    if !bot_id.is_empty() {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "events_api",
+            reason: "bot_message",
+        }
+    }
+    let user_id: str = json_field_str(ev, "user")
+    if user_id.is_empty() || (!bot_user_id.is_empty() && user_id == bot_user_id) {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "events_api",
+            reason: "bot_self",
+        }
+    }
+    let channel_id: str = json_field_str(ev, "channel")
+    let message_id: str = json_field_str(ev, "ts")
+    let thread_id: str = json_field_str(ev, "thread_ts")
+    let text: str = json_field_str(ev, "text")
+    let channel_type: str = json_field_str(ev, "channel_type")
+    let is_dm: bool = channel_type == "im" || channel_id.starts_with("D")
+    let mention_tag: str = if bot_user_id.is_empty() { "" } else { "<@${bot_user_id}>" }
+    let is_mention: bool = ev_type == "app_mention"
+        || (!mention_tag.is_empty() && text.contains(mention_tag))
+    let payload_event_id: str = json_field_str(payload, "event_id")
+    let event_id: str = if !payload_event_id.is_empty() {
+        payload_event_id
+    } else if !channel_id.is_empty() && !message_id.is_empty() {
+        "slack:${channel_id}:${message_id}"
+    } else {
+        envelope_id.clone()
+    }
+    SlackFrame.Event {
+        envelope_id,
+        event: InboundEvent.Message {
+            event_id,
+            platform: Platform.Slack,
+            channel_id,
+            thread_id,
+            message_id,
+            user_id,
+            text,
+            is_mention,
+            is_dm,
+        },
+    }
+}
+
+priv fn parse_slack_interactive(
+    move envelope_id: str,
+    root: std.json.Value,
+    bot_user_id: str,
+) -> SlackFrame {
+    let .Some(payload) = root.get_view("payload") else {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "interactive",
+            reason: "missing_payload",
+        }
+    }
+    let ptype: str = json_field_str(payload, "type")
+    if ptype != "block_actions" {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "interactive",
+            reason: "unsupported_interactive:${ptype}",
+        }
+    }
+    let user_id: str = if payload.get_view("user") is .Some(u) {
+        json_field_str(u, "id")
+    } else {
+        ""
+    }
+    if user_id.is_empty() || (!bot_user_id.is_empty() && user_id == bot_user_id) {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "interactive",
+            reason: "bot_self",
+        }
+    }
+    let channel_id: str = if payload.get_view("channel") is .Some(ch) {
+        json_field_str(ch, "id")
+    } else {
+        ""
+    }
+    let resolved_channel: str = if !channel_id.is_empty() {
+        channel_id
+    } else if payload.get_view("container") is .Some(ct) {
+        json_field_str(ct, "channel_id")
+    } else {
+        ""
+    }
+    let thread_id: str = if payload.get_view("container") is .Some(ct) {
+        let ct_thread: str = json_field_str(ct, "thread_ts")
+        if !ct_thread.is_empty() {
+            ct_thread
+        } else if payload.get_view("message") is .Some(msg) {
+            let mt: str = json_field_str(msg, "thread_ts")
+            if !mt.is_empty() { mt } else { json_field_str(msg, "ts") }
+        } else {
+            ""
+        }
+    } else if payload.get_view("message") is .Some(msg) {
+        let mt: str = json_field_str(msg, "thread_ts")
+        if !mt.is_empty() { mt } else { json_field_str(msg, "ts") }
+    } else {
+        ""
+    }
+    let .Some(actions) = payload.get_view("actions") else {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "interactive",
+            reason: "missing_actions",
+        }
+    }
+    let .Some(first_action) = actions.at_view(0u64) else {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "interactive",
+            reason: "empty_actions",
+        }
+    }
+    let action_id: str = json_field_str(first_action, "action_id")
+    let .Some(parsed_action) = parse_approval_action_id(action_id) else {
+        return SlackFrame.Ignored {
+            envelope_id,
+            frame_type: "interactive",
+            reason: "unrecognized_action:${action_id}",
+        }
+    }
+    let action_ts: str = json_field_str(first_action, "action_ts")
+    let event_id: str = if !action_ts.is_empty() {
+        "slack_action:${parsed_action.request_id}:${action_ts}"
+    } else if !envelope_id.is_empty() {
+        "slack_action:${parsed_action.request_id}:${envelope_id}"
+    } else {
+        "slack_action:${parsed_action.request_id}:${user_id}"
+    }
+    SlackFrame.Event {
+        envelope_id,
+        event: InboundEvent.ApprovalAction {
+            event_id,
+            platform: Platform.Slack,
+            channel_id: resolved_channel,
+            thread_id,
+            user_id,
+            request_id: parsed_action.request_id,
+            approved: parsed_action.approved,
+        },
+    }
+}
+
+/// Pure Slack Socket Mode wire parser.
+/// Extracts `envelope_id` and `type`, ignores bot self-messages, and normalizes
+/// `events_api` (`app_mention`/`message`) and `interactive` (`block_actions`) frames.
+pub fn parse_slack_envelope(raw_json: str, bot_user_id: str) -> SlackFrame fails { ChannelError } {
+    let root: std.json.Value = parse_json_value(raw_json)?
+    let frame_type: str = json_field_str(root, "type")
+    if frame_type.is_empty() {
+        fail ChannelError.Parse { detail: "slack envelope missing type" }
+    }
+    let envelope_id: str = json_field_str(root, "envelope_id")
+    if frame_type == "hello" {
+        let num_connections: u64 = json_field_u64(root, "num_connections") ?? 0u64
+        return SlackFrame.Hello { num_connections }
+    }
+    if frame_type == "disconnect" {
+        let reason: str = json_field_str(root, "reason")
+        return SlackFrame.Disconnect { reason }
+    }
+    if frame_type == "events_api" {
+        return parse_slack_events_api(move envelope_id, root, bot_user_id)
+    }
+    if frame_type == "interactive" {
+        return parse_slack_interactive(move envelope_id, root, bot_user_id)
+    }
+    SlackFrame.Ignored {
+        envelope_id,
+        frame_type,
+        reason: "unhandled_envelope_type",
+    }
+}
+
+// --- Slack Web API HTTPS methods ---
+
+priv fn slack_post_api(
+    config: SlackConfig,
+    use_app_token: bool,
+    endpoint: str,
+    json_body: str,
+) -> std.json.Value needs { http.Client } fails { ChannelError } {
+    let token: str = if use_app_token { config.app_token } else { config.bot_token }
+    if token.is_empty() {
+        fail ChannelError.InvalidConfig { detail: "slack token is empty" }
+    }
+    let url: str = "${config.api_base}/${endpoint}"
+    let base_req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(json_body)
+        .with_timeout(default_http_timeout())
+    let req: http.ClientRequest = try {
+        base_req
+            .with_bearer(token)?
+            .with_header("Content-Type", SLACK_JSON_CONTENT_TYPE)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    let resp: http.ClientResponse = try {
+        let raw_resp: http.ClientResponse = http.Client.execute(req)?
+        raw_resp.filter_status_ok()?
+    } catch {
+        err => fail map_client_error(err),
+    }
+    let body: str = try {
+        resp.text()?
+    } catch {
+        err => fail map_client_error(err),
+    }
+    parse_json_value(body)?
+}
+
+priv fn slack_require_ok(
+    root: std.json.Value,
+    allow_error_code: str,
+) fails { ChannelError } {
+    let ok: bool = json_field_bool(root, "ok") ?? false
+    if ok {
+        return ()
+    }
+    let code: str = json_field_str(root, "error")
+    if !allow_error_code.is_empty() && code == allow_error_code {
+        return ()
+    }
+    let resolved_code: str = if code.is_empty() { "unknown_error" } else { code }
+    fail ChannelError.ApiRefused {
+        platform: Platform.Slack,
+        code: resolved_code.clone(),
+        detail: "slack api returned ok=false: ${resolved_code}",
+    }
+}
+
+/// Calls `POST https://slack.com/api/apps.connections.open` with the app-level token (`xapp-...`)
+/// and returns the dynamic `wss://` Socket Mode URL.
+pub fn slack_open_socket_url(config: SlackConfig) -> str needs { http.Client } fails { ChannelError } {
+    let root: std.json.Value = slack_post_api(
+        config,
+        true,
+        "apps.connections.open",
+        "{}",
+    )?
+    slack_require_ok(root, "")?
+    let url: str = json_field_str(root, "url")
+    if url.is_empty() {
+        fail ChannelError.Parse { detail: "slack apps.connections.open response missing url" }
+    }
+    url
+}
+
+/// Calls `POST https://slack.com/api/chat.postMessage` with UTF-8 JSON charset and returns `ts`.
+pub fn slack_post_message(
+    config: SlackConfig,
+    reply: OutboundReply,
+) -> str needs { http.Client } fails { ChannelError } {
+    let payload: str = encode_slack_post_message(reply)
+    let root: std.json.Value = slack_post_api(
+        config,
+        false,
+        "chat.postMessage",
+        payload,
+    )?
+    slack_require_ok(root, "")?
+    json_field_str(root, "ts")
+}
+
+/// Posts a Block Kit approval card with `vein_approve:<id>` and `vein_deny:<id>` buttons.
+pub fn slack_post_approval_card(
+    config: SlackConfig,
+    card: ApprovalCard,
+) -> str needs { http.Client } fails { ChannelError } {
+    let payload: str = encode_slack_approval_card(card)
+    let root: std.json.Value = slack_post_api(
+        config,
+        false,
+        "chat.postMessage",
+        payload,
+    )?
+    slack_require_ok(root, "")?
+    json_field_str(root, "ts")
+}
+
+/// Adds an emoji reaction (`reactions.add`) as a read receipt or processing indicator.
+pub fn slack_add_reaction(
+    config: SlackConfig,
+    channel: str,
+    ts: str,
+    emoji: str,
+) needs { http.Client } fails { ChannelError } {
+    let payload: str = encode_slack_reaction(channel, ts, emoji)
+    let root: std.json.Value = slack_post_api(
+        config,
+        false,
+        "reactions.add",
+        payload,
+    )?
+    slack_require_ok(root, "already_reacted")?
+}
+
+// --- Slack Socket Mode WebSocket Runner ---
+
+/// Stateful Slack Socket Mode runner with reconnect backoff and replay deduplication.
+pub struct SlackSocketRunner {
+    pub config: SlackConfig,
+    pub deduper: EventDeduper,
+    pub ws_dial: http.WsDialConfig,
+    pub reconnect_attempts: u64,
+}
+
+/// Creates a new `SlackSocketRunner` from `config`.
+pub fn SlackSocketRunner.new(config: SlackConfig) -> SlackSocketRunner {
+    let cap: u64 = config.dedupe_capacity
+    SlackSocketRunner {
+        config: config.clone(),
+        deduper: EventDeduper.new(cap),
+        ws_dial: http.WsDialConfig { connect_timeout_ms: 10_000u64 },
+        reconnect_attempts: 0u64,
+    }
+}
+
+/// Configures custom WebSocket dial policy (for example localhost test sockets).
+pub fn SlackSocketRunner.with_dial_config(
+    move r: SlackSocketRunner,
+    ws_dial: http.WsDialConfig,
+) -> SlackSocketRunner {
+    let SlackSocketRunner { config, deduper, reconnect_attempts, .. } = move r
+    SlackSocketRunner {
+        config,
+        deduper,
+        ws_dial,
+        reconnect_attempts,
+    }
+}
+
+/// Advances and returns the next exponential reconnect backoff delay in milliseconds.
+pub fn SlackSocketRunner.next_backoff_ms(mut r: SlackSocketRunner) -> u64 {
+    let delay: u64 = compute_backoff_ms(
+        r.reconnect_attempts,
+        r.config.initial_backoff_ms,
+        r.config.max_backoff_ms,
+    )
+    r.reconnect_attempts += 1u64
+    delay
+}
+
+/// Resets the reconnect backoff counter after a healthy session handshake.
+pub fn SlackSocketRunner.reset_backoff(mut r: SlackSocketRunner) {
+    r.reconnect_attempts = 0u64
+}
+
+/// Pure step function handling one incoming Slack Socket Mode text frame.
+/// Always builds an ACK for any non-empty `envelope_id`, even when deduplicated.
+pub fn SlackSocketRunner.handle_text_frame(
+    mut r: SlackSocketRunner,
+    raw_json: str,
+) -> SlackStepOutput fails { ChannelError } {
+    let frame: SlackFrame = parse_slack_envelope(raw_json, r.config.bot_user_id)?
+    match move frame {
+        .Hello { .. } => {
+            r.reset_backoff()
+            SlackStepOutput {
+                ack_json: .None,
+                event: .None,
+                should_reconnect: false,
+            }
+        },
+        .Disconnect { .. } => SlackStepOutput {
+            ack_json: .None,
+            event: .None,
+            should_reconnect: true,
+        },
+        .Event { envelope_id, event } => {
+            let ack_json: Option<str> = if envelope_id.is_empty() {
+                .None
+            } else {
+                .Some(encode_slack_ack(envelope_id))
+            }
+            let fresh: bool = r.deduper.check_and_record(event.event_id())
+            SlackStepOutput {
+                ack_json,
+                event: if fresh { .Some(move event) } else { .None },
+                should_reconnect: false,
+            }
+        },
+        .Ignored { envelope_id, .. } => {
+            let ack_json: Option<str> = if envelope_id.is_empty() {
+                .None
+            } else {
+                .Some(encode_slack_ack(envelope_id))
+            }
+            SlackStepOutput {
+                ack_json,
+                event: .None,
+                should_reconnect: false,
+            }
+        },
+    }
+}
+
+/// Connects to `wss_url` and runs one Socket Mode poll session.
+/// Returns `SessionExit.Stopped` when `on_event` returns `false`.
+pub fn SlackSocketRunner.run_session(
+    mut r: SlackSocketRunner,
+    wss_url: str,
+    on_event: (InboundEvent) -> bool,
+) -> SessionExit
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let conn_res: Result<http.WsConn, http.WsConnError> = try {
+        http.WsConn.connect(
+            wss_url,
+            [("User-Agent", "vein/0.1")],
+            .None,
+            r.ws_dial,
+        )?
+    }
+    let conn: http.WsConn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(err) => {
+            let mapped: ChannelError = map_ws_error(err)
+            return SessionExit.TransportError {
+                detail: std.text.show<ChannelError>(mapped),
+            }
+        },
+    }
+    let poll_ms: u64 = if r.config.ws_poll_ms == 0u64 { DEFAULT_WS_POLL_MS } else { r.config.ws_poll_ms }
+    loop {
+        let dl: u64 = http.read_deadline(std.sys.Clock.now(), poll_ms)
+        let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            conn.next_event(dl)?
+        }
+        match move ev_res {
+            .Err(err) => {
+                if is_ws_timeout(err) {
+                    continue
+                }
+                http.WsConn.abort(move conn)
+                let mapped: ChannelError = map_ws_error(err)
+                return SessionExit.TransportError {
+                    detail: std.text.show<ChannelError>(mapped),
+                }
+            },
+            .Ok(.None) => {
+                http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                return SessionExit.Closed
+            },
+            .Ok(.Some(http.WsEvent.Closed(_))) => {
+                http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                return SessionExit.Closed
+            },
+            .Ok(.Some(http.WsEvent.Message(http.WsMessage.Text(txt)))) => {
+                let step_res: Result<SlackStepOutput, ChannelError> = try {
+                    r.handle_text_frame(txt)?
+                }
+                match move step_res {
+                    .Err(_) => continue,
+                    .Ok(step) => {
+                        let SlackStepOutput { ack_json, event, should_reconnect } = move step
+                        if ack_json is .Some(ack) {
+                            let send_dl: u64 = http.read_deadline(std.sys.Clock.now(), 2_500u64)
+                            let send_res: Result<(), http.WsConnError> = try {
+                                conn.send_text(ack, send_dl)?
+                                ()
+                            }
+                            if send_res is .Err(send_err) {
+                                http.WsConn.abort(move conn)
+                                let mapped: ChannelError = map_ws_error(send_err)
+                                return SessionExit.TransportError {
+                                    detail: std.text.show<ChannelError>(mapped),
+                                }
+                            }
+                        }
+                        if event is .Some(ev) {
+                            let keep_running: bool = on_event(ev)
+                            if !keep_running {
+                                http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                                return SessionExit.Stopped
+                            }
+                        }
+                        if should_reconnect {
+                            http.WsConn.close(move conn, http.WsClose.normal(), 2_000u64)
+                            return SessionExit.ReconnectRequested
+                        }
+                    },
+                }
+            },
+            .Ok(.Some(http.WsEvent.Opened { .. }))
+                | .Ok(.Some(http.WsEvent.Message(http.WsMessage.Binary(_))))
+                | .Ok(.Some(http.WsEvent.Ping(_)))
+                | .Ok(.Some(http.WsEvent.Pong(_))) => continue,
+        }
+    }
+}
+
+/// Runs Slack Socket Mode continuously with exponential backoff reconnects until `on_event`
+/// returns `false` or `max_reconnects` consecutive reconnects are exhausted (`0` = unlimited).
+pub fn SlackSocketRunner.run_with_max_reconnects(
+    mut r: SlackSocketRunner,
+    max_reconnects: u64,
+    on_event: (InboundEvent) -> bool,
+) -> SessionExit
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let reconnects: u64 = 0u64
+    loop {
+        let url_res: Result<str, ChannelError> = try {
+            slack_open_socket_url(r.config)?
+        }
+        let exit: SessionExit = match move url_res {
+            .Ok(wss_url) => r.run_session(wss_url, on_event),
+            .Err(err) => SessionExit.TransportError {
+                detail: std.text.show<ChannelError>(err),
+            },
+        }
+        if exit is SessionExit.Stopped {
+            return SessionExit.Stopped
+        }
+        if max_reconnects > 0u64 && reconnects >= max_reconnects {
+            return exit
+        }
+        reconnects += 1u64
+        let backoff_ms: u64 = r.next_backoff_ms()
+        std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
+    }
+}
+
+/// Runs Slack Socket Mode indefinitely until `on_event` returns `false`.
+pub fn SlackSocketRunner.run(
+    mut r: SlackSocketRunner,
+    on_event: (InboundEvent) -> bool,
+) -> SessionExit
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    r.run_with_max_reconnects(0u64, on_event)
+}

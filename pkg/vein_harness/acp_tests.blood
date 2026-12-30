@@ -1,0 +1,326 @@
+namespace vein_harness
+
+priv fn write_mock_acp_resume_script(script_path: str, log_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body: str = "#!/bin/sh\n"
+    body.push("LOG=\"${log_path}\"\n")
+    body.push("printf 'ENV:cert=%s|dir=%s|node=%s\\n' \"$$SSL_CERT_FILE\" \"$$SSL_CERT_DIR\" \"$$NODE_EXTRA_CA_CERTS\" >> \"$$LOG\"\n")
+    body.push("while IFS= read -r line; do\n")
+    body.push("  id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+    body.push("  case \"$$line\" in\n")
+    body.push("    *'\"method\":\"initialize\"'*)\n")
+    body.push("      printf 'INIT\\n' >> \"$$LOG\"\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}}},\"agentInfo\":{\"name\":\"mock-acp\",\"version\":\"1.0.0\"}}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("    *'\"method\":\"session/new\"'*)\n")
+    body.push("      printf 'NEW\\n' >> \"$$LOG\"\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"sess-mock-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"default-m\"},{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"high\"},{\"id\":\"mode\",\"category\":\"mode\",\"currentValue\":\"default\"}]}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("    *'\"method\":\"session/resume\"'*)\n")
+    body.push("      printf 'RESUME\\n' >> \"$$LOG\"\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"sess-mock-1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"default-m\"},{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"high\"},{\"id\":\"mode\",\"category\":\"mode\",\"currentValue\":\"default\"}]}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("    *'\"method\":\"session/set_config_option\"'*)\n")
+    body.push("      printf 'SET_CFG:%s\\n' \"$$line\" >> \"$$LOG\"\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"gemini-4-neon\"},{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"low\"},{\"id\":\"mode\",\"category\":\"mode\",\"currentValue\":\"accept-edits\"}]}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("    *'\"method\":\"session/prompt\"'*)\n")
+    body.push("      case \"$$line\" in\n")
+    body.push("        *'DO_ALLOW'*)\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"id\":700,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess-mock-1\",\"toolCall\":{\"toolCallId\":\"tc-allow\",\"title\":\"git status\",\"kind\":\"execute\",\"locations\":[{\"path\":\"/tmp/repo\"}],\"rawInput\":{\"cmd\":\"git status\"}},\"options\":[{\"optionId\":\"opt-once\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"opt-no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}\\n'\n")
+    body.push("          IFS= read -r perm_reply\n")
+    body.push("          printf 'PERM_ALLOW_REPLY:%s\\n' \"$$perm_reply\" >> \"$$LOG\"\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-mock-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-allow\",\"title\":\"git status\",\"kind\":\"execute\",\"status\":\"in_progress\"}}}\\n'\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-mock-1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-allow\",\"title\":\"git status\",\"kind\":\"execute\",\"status\":\"completed\"}}}\\n'\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-mock-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"TURN1_APPROVED\"}}}}\\n'\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$$id\"\n")
+    body.push("          ;;\n")
+    body.push("        *'DO_DENY'*)\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"id\":701,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess-mock-1\",\"toolCall\":{\"toolCallId\":\"tc-deny\",\"title\":\"rm -rf /tmp/x\",\"kind\":\"execute\",\"rawInput\":{\"cmd\":\"rm\"}},\"options\":[{\"optionId\":\"opt-once\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"optionId\":\"opt-no\",\"name\":\"Deny\",\"kind\":\"reject_once\"}]}}\\n'\n")
+    body.push("          IFS= read -r perm_reply\n")
+    body.push("          printf 'PERM_DENY_REPLY:%s\\n' \"$$perm_reply\" >> \"$$LOG\"\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-mock-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"TURN2_DENIED\"}}}}\\n'\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$$id\"\n")
+    body.push("          ;;\n")
+    body.push("        *)\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-mock-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"TURN3_RESUMED\"}}}}\\n'\n")
+    body.push("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$$id\"\n")
+    body.push("          ;;\n")
+    body.push("      esac\n")
+    body.push("      ;;\n")
+    body.push("  esac\n")
+    body.push("done\n")
+    std.sys.write_text(script_path, body)?
+}
+
+priv fn write_mock_acp_load_script(script_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body: str = "#!/bin/sh\n"
+    body.push("while IFS= read -r line; do\n")
+    body.push("  id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+    body.push("  case \"$$line\" in\n")
+    body.push("    *'\"method\":\"initialize\"'*)\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true},\"agentInfo\":{\"name\":\"mock-mori\",\"version\":\"0.1.5\"}}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("    *'\"method\":\"session/load\"'*)\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-load-1\",\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"OLD_USER_PROMPT\"}}}}\\n'\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-load-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"HISTORICAL_REPLAY_LEAK\"}}}}\\n'\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"medium\"}]}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("    *'\"method\":\"session/set_config_option\"'*)\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"low\"}]}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("    *'\"method\":\"session/prompt\"'*)\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-load-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"FRESH_TURN_ONLY\"}}}}\\n'\n")
+    body.push("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$$id\"\n")
+    body.push("      ;;\n")
+    body.push("  esac\n")
+    body.push("done\n")
+    std.sys.write_text(script_path, body)?
+}
+
+test "ACP full lifecycle: category config, permission allow/deny, tool events, suspend and cold resume" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-acp-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let script: str = dir.join("mock_acp.sh")?
+        let log_file: str = dir.join("acp.log")?
+        write_mock_acp_resume_script(script, log_file)?
+
+        let profile: HarnessProfile = HarnessProfile {
+            name: "mock-acp",
+            kind: HarnessKind.Acp,
+            command: "/bin/sh",
+            args: [script],
+            model: .Some("gemini-4-neon"),
+            thought_level: .Some("low"),
+            mode: .Some("accept-edits"),
+            idle_timeout_ms: 1_000u64,
+        }
+
+        let client: AcpClient = AcpClient.new(profile, dir.path())
+
+        // Turn 1: allow permission + tool start/finish lifecycle events
+        let events1: Vec<str> = []
+        let r1: Result<TurnOutput, HarnessError> = try {
+            client.prompt(
+                "DO_ALLOW",
+                5_000u64,
+                { p =>
+                    let opt: str = p.find_option_by_kind("allow_once") ?? "opt-once"
+                    PermissionChoice.allow_once(opt)
+                },
+                { ev =>
+                    match ev {
+                        AcpLifecycleEvent.PermissionRequested { prompt } => events1.push("perm:${prompt.tool_call_id}"),
+                        AcpLifecycleEvent.ToolExecStarted { tool_call_id, .. } => events1.push("start:${tool_call_id}"),
+                        AcpLifecycleEvent.ToolExecFinished { tool_call_id, status, .. } => events1.push("finish:${tool_call_id}:${status}"),
+                        AcpLifecycleEvent.TextDelta { text } => events1.push("text:${text}"),
+                    }
+                },
+            )?
+        }
+        match r1 {
+            .Ok(out1) => {
+                assert out1.session_id == "sess-mock-1"
+                assert out1.text == "TURN1_APPROVED"
+                assert out1.stop_reason == "end_turn"
+                assert out1.tool_events.len() == 2u64
+                assert events1 == ["perm:tc-allow", "start:tc-allow", "finish:tc-allow:completed", "text:TURN1_APPROVED"]
+            },
+            .Err(_) => {
+                AcpClient.close(move client)
+                assert false
+            },
+        }
+
+        // Turn 2: deny permission
+        let r2: Result<TurnOutput, HarnessError> = try {
+            client.prompt(
+                "DO_DENY",
+                5_000u64,
+                { p =>
+                    let opt: str = p.find_option_by_kind("reject_once") ?? "opt-no"
+                    PermissionChoice.reject_once(opt)
+                },
+                { _ => {} },
+            )?
+        }
+        match r2 {
+            .Ok(out2) => {
+                assert out2.text == "TURN2_DENIED"
+            },
+            .Err(_) => {
+                AcpClient.close(move client)
+                assert false
+            },
+        }
+
+        // Suspend cleanly (zero idle tax), preserving session_id
+        assert client.is_running()
+        client.suspend()
+        assert !client.is_running()
+        assert client.session_id() == .Some("sess-mock-1")
+
+        // Turn 3: cold wake -> initialize -> session/resume -> re-apply config options -> prompt
+        let r3: Result<TurnOutput, HarnessError> = try {
+            client.prompt(
+                "AFTER_SUSPEND",
+                5_000u64,
+                { _ => PermissionChoice.cancelled() },
+                { _ => {} },
+            )?
+        }
+        match r3 {
+            .Ok(out3) => {
+                assert out3.session_id == "sess-mock-1"
+                assert out3.text == "TURN3_RESUMED"
+            },
+            .Err(_) => {
+                AcpClient.close(move client)
+                assert false
+            },
+        }
+
+        AcpClient.close(move client)
+
+        // Verify mock server observed scrubbed env, category-matched reasoning_effort, and re-applied config after cold resume
+        let log_text: str = std.sys.Fs.read_text(log_file)?
+        assert log_text.contains("ENV:cert=|dir=|node=\n")
+        assert log_text.contains("NEW\n")
+        assert log_text.contains("RESUME\n")
+        assert log_text.contains("PERM_ALLOW_REPLY:")
+        assert log_text.contains("\"optionId\":\"opt-once\"")
+        assert log_text.contains("PERM_DENY_REPLY:")
+        assert log_text.contains("\"optionId\":\"opt-no\"")
+        // Count SET_CFG lines: 3 after session/new + 3 after cold session/resume = 6 total
+        let set_cfg_count: u64 = 0u64
+        let reasoning_effort_count: u64 = 0u64
+        let lines: Vec<str> = log_text.lines()
+        for i in 0u64..lines.len() {
+            if lines[i].starts_with("SET_CFG:") {
+                set_cfg_count = set_cfg_count + 1u64
+                if lines[i].contains("\"configId\":\"reasoning_effort\"") && lines[i].contains("\"value\":\"low\"") {
+                    reasoning_effort_count = reasoning_effort_count + 1u64
+                }
+            }
+        }
+        assert set_cfg_count == 6u64
+        assert reasoning_effort_count == 2u64
+    }
+}
+
+test "ACP session/load fallback suppresses historical replay chunks" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-acp-load-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let script: str = dir.join("mock_load.sh")?
+        write_mock_acp_load_script(script)?
+
+        let profile: HarnessProfile = HarnessProfile {
+            name: "mock-mori",
+            kind: HarnessKind.Acp,
+            command: "/bin/sh",
+            args: [script],
+            thought_level: .Some("low"),
+        }
+        let client: AcpClient = AcpClient.with_session_id(profile, dir.path(), "sess-load-1")
+        let deltas: Vec<str> = []
+
+        let res: Result<TurnOutput, HarnessError> = try {
+            client.prompt(
+                "NEW_PROMPT",
+                5_000u64,
+                { _ => PermissionChoice.cancelled() },
+                { ev =>
+                    match ev {
+                        AcpLifecycleEvent.TextDelta { text } => deltas.push(text.clone()),
+                        _ => {},
+                    }
+                },
+            )?
+        }
+        match res {
+            .Ok(out) => {
+                assert out.session_id == "sess-load-1"
+                assert out.text == "FRESH_TURN_ONLY"
+                assert !out.text.contains("HISTORICAL_REPLAY_LEAK")
+                assert deltas == ["FRESH_TURN_ONLY"]
+            },
+            .Err(_) => {
+                AcpClient.close(move client)
+                assert false
+            },
+        }
+        AcpClient.close(move client)
+    }
+}
+
+test "check_agy_always_proceed_warning detects always-proceed and ignores safe settings" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-acp-warn-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let risky: str = dir.join("risky.json")?
+        let safe: str = dir.join("safe.json")?
+        let missing: str = dir.join("missing.json")?
+
+        std.sys.write_text(risky, "{\"toolPermission\":\"always-proceed\"}")?
+        std.sys.write_text(safe, "{\"toolPermission\":\"ask\"}")?
+
+        let w1: Option<str> = check_agy_always_proceed_warning(risky)
+        match w1 {
+            .Some(msg) => assert msg.contains("always-proceed"),
+            .None => assert false,
+        }
+        assert check_agy_always_proceed_warning(safe).is_none()
+        assert check_agy_always_proceed_warning(missing).is_none()
+    }
+}
+
+test "ACP cancelled permission choice and idle should_suspend check" {
+    provide { std.sys.Host } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-acp-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let script: str = dir.join("mock_cancel.sh")?
+        let log_file: str = dir.join("cancel.log")?
+        write_mock_acp_resume_script(script, log_file)?
+
+        let profile: HarnessProfile = HarnessProfile {
+            name: "mock-acp",
+            kind: HarnessKind.Acp,
+            command: "/bin/sh",
+            args: [script],
+            idle_timeout_ms: 500u64,
+        }
+        let client: AcpClient = AcpClient.new(profile, dir.path())
+        assert !client.should_suspend(std.sys.Clock.now())
+
+        let res: Result<TurnOutput, HarnessError> = try {
+            client.prompt(
+                "DO_DENY",
+                5_000u64,
+                { _ => PermissionChoice.cancelled() },
+                { _ => {} },
+            )?
+        }
+        match res {
+            .Ok(out) => {
+                assert out.text == "TURN2_DENIED"
+            },
+            .Err(_) => {
+                AcpClient.close(move client)
+                assert false
+            },
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        assert !client.should_suspend(now_ns)
+        assert client.should_suspend(now_ns + 1_000_000_000u64)
+
+        AcpClient.close(move client)
+
+        let log_text: str = std.sys.Fs.read_text(log_file)?
+        assert log_text.contains("\"outcome\":\"cancelled\"")
+    }
+}

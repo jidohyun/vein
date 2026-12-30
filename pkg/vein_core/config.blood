@@ -1,0 +1,225 @@
+namespace vein_core
+
+/// Error returned when a `VeinConfig` fails validation.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub field: str,
+    pub message: str,
+}
+
+/// Lead session configuration (tier 1 orchestrator).
+@derive(Eq, Show, std.Json)
+pub struct LeadConfig {
+    pub harness: str = "agy",
+    pub cwd: str = ".",
+    pub model: str = "",
+    pub thought_level: str = "",
+    pub mode: str = "",
+    pub permission_profile: str = "lead-readonly",
+}
+
+/// Harness profile supporting both ACP (`acp`) and declarative CLI NDJSON (`cli_ndjson`).
+@derive(Eq, Show, std.Json)
+pub struct HarnessConfig {
+    pub name: str,
+    pub kind: str = "acp",
+    pub preset: str = "",
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub resume_args: Vec<str> = [],
+    pub model: str = "",
+    pub thought_level: str = "",
+    pub mode: str = "",
+    pub idle_timeout_secs: u64 = 300u64,
+    pub session_dir: str = "",
+    pub env_strip: Vec<str> = [],
+}
+
+/// Messenger channel configuration for Slack Socket Mode or Discord Gateway.
+@derive(Eq, Show, std.Json)
+pub struct ChannelConfig {
+    pub name: str,
+    pub platform: str,
+    pub enabled: bool = true,
+    pub bot_token_env: str = "",
+    pub app_token_env: str = "",
+    pub bot_user_id: str = "",
+    pub allowed_channels: Vec<str> = [],
+    pub intents: u64 = 37377u64,
+}
+
+/// Permission policy bound to a profile and role (`lead`, `worker`, `readonly`, `admin`).
+@derive(Eq, Show, std.Json)
+pub struct PermissionPolicy {
+    pub profile: str,
+    pub role: str = "worker",
+    pub default_decision: str = "ask",
+    pub allow_tools: Vec<str> = [],
+    pub deny_tools: Vec<str> = [],
+    pub ask_tools: Vec<str> = [],
+}
+
+/// Deterministic CLI hook command configuration.
+@derive(Eq, Show, std.Json)
+pub struct HookSpec {
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+/// The three deterministic hook points exposed by vein.
+@derive(Eq, Show, std.Json)
+pub struct HooksConfig {
+    pub verify_done: Option<HookSpec> = .None,
+    pub pre_post: Option<HookSpec> = .None,
+    pub on_permission: Option<HookSpec> = .None,
+}
+
+/// Top-level unified configuration schema decoded from `vein.json` or `vein.toml`.
+@derive(Eq, Show, std.Json)
+pub struct VeinConfig {
+    pub socket_path: str = "/tmp/vein.sock",
+    pub data_dir: str = ".vein",
+    pub max_queue: u64 = 16u64,
+    pub idle_timeout_secs: u64 = 300u64,
+    pub objection_window_secs: u64 = 300u64,
+    pub lead: LeadConfig = LeadConfig {},
+    pub harnesses: Vec<HarnessConfig> = [],
+    pub channels: Vec<ChannelConfig> = [],
+    pub permissions: Vec<PermissionPolicy> = [],
+    pub hooks: HooksConfig = HooksConfig {},
+}
+
+priv fn cfg_err(field: str, message: str) -> ConfigError {
+    ConfigError {
+        field: field.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn validate_hook_opt(field: str, spec_opt: Option<HookSpec>) fails { ConfigError } {
+    if spec_opt is .Some(spec) {
+        if spec.command.trim().is_empty() {
+            fail cfg_err(field, "hook command must not be empty")
+        }
+        if spec.timeout_ms == 0u64 {
+            fail cfg_err(field, "hook timeout_ms must be >= 1")
+        }
+    }
+}
+
+/// Validate all invariants of `VeinConfig` deterministically (pure, no I/O).
+pub fn validate_config(config: VeinConfig) fails { ConfigError } {
+    if config.socket_path.trim().is_empty() {
+        fail cfg_err("socket_path", "socket_path must not be empty")
+    }
+    if config.data_dir.trim().is_empty() {
+        fail cfg_err("data_dir", "data_dir must not be empty")
+    }
+    if config.max_queue == 0u64 {
+        fail cfg_err("max_queue", "max_queue must be >= 1")
+    }
+    if config.idle_timeout_secs == 0u64 {
+        fail cfg_err("idle_timeout_secs", "idle_timeout_secs must be >= 1")
+    }
+    if config.objection_window_secs == 0u64 {
+        fail cfg_err("objection_window_secs", "objection_window_secs must be >= 1")
+    }
+    if config.lead.harness.trim().is_empty() {
+        fail cfg_err("lead.harness", "lead.harness must not be empty")
+    }
+    if config.lead.cwd.trim().is_empty() {
+        fail cfg_err("lead.cwd", "lead.cwd must not be empty")
+    }
+
+    let seen_harnesses: Set<str> = Set.new()
+    for h in config.harnesses {
+        if h.name.trim().is_empty() {
+            fail cfg_err("harnesses.name", "harness name must not be empty")
+        }
+        if !seen_harnesses.insert(h.name.clone()) {
+            fail cfg_err("harnesses.name", "duplicate harness name: ${h.name}")
+        }
+        if h.kind != "acp" && h.kind != "cli_ndjson" {
+            fail cfg_err("harnesses.kind", "harness ${h.name} kind must be 'acp' or 'cli_ndjson'")
+        }
+        if !h.preset.is_empty()
+            && h.preset != "agy"
+            && h.preset != "mori"
+            && h.preset != "claude"
+            && h.preset != "codex"
+            && h.preset != "omo"
+        {
+            fail cfg_err("harnesses.preset", "unknown harness preset: ${h.preset}")
+        }
+        if h.preset.is_empty() && h.command.trim().is_empty() {
+            fail cfg_err("harnesses.command", "harness ${h.name} requires either a preset or a command")
+        }
+        if h.idle_timeout_secs == 0u64 {
+            fail cfg_err("harnesses.idle_timeout_secs", "harness ${h.name} idle_timeout_secs must be >= 1")
+        }
+    }
+
+    if !config.harnesses.is_empty() && !seen_harnesses.contains(config.lead.harness) {
+        fail cfg_err("lead.harness", "lead harness '${config.lead.harness}' is not declared in harnesses")
+    }
+
+    let seen_channels: Set<str> = Set.new()
+    for ch in config.channels {
+        if ch.name.trim().is_empty() {
+            fail cfg_err("channels.name", "channel name must not be empty")
+        }
+        if !seen_channels.insert(ch.name.clone()) {
+            fail cfg_err("channels.name", "duplicate channel name: ${ch.name}")
+        }
+        if ch.platform != "slack" && ch.platform != "discord" {
+            fail cfg_err("channels.platform", "channel ${ch.name} platform must be 'slack' or 'discord'")
+        }
+    }
+
+    let seen_profiles: Set<str> = Set.new()
+    for p in config.permissions {
+        if p.profile.trim().is_empty() {
+            fail cfg_err("permissions.profile", "permission profile name must not be empty")
+        }
+        if !seen_profiles.insert(p.profile.clone()) {
+            fail cfg_err("permissions.profile", "duplicate permission profile: ${p.profile}")
+        }
+        if p.role != "lead" && p.role != "worker" && p.role != "readonly" && p.role != "admin" {
+            fail cfg_err("permissions.role", "permission profile ${p.profile} has invalid role: ${p.role}")
+        }
+        if p.default_decision != "allow" && p.default_decision != "deny" && p.default_decision != "ask" {
+            fail cfg_err("permissions.default_decision", "permission profile ${p.profile} default_decision must be allow, deny, or ask")
+        }
+    }
+
+    if !config.permissions.is_empty() && !config.lead.permission_profile.is_empty() {
+        if !seen_profiles.contains(config.lead.permission_profile) {
+            fail cfg_err("lead.permission_profile", "lead permission_profile '${config.lead.permission_profile}' is not declared in permissions")
+        }
+    }
+
+    validate_hook_opt("hooks.verify_done", config.hooks.verify_done)?
+    validate_hook_opt("hooks.pre_post", config.hooks.pre_post)?
+    validate_hook_opt("hooks.on_permission", config.hooks.on_permission)?
+}
+
+/// Look up a configured harness by name.
+pub fn VeinConfig.find_harness(config: VeinConfig, name: str) -> Option<HarnessConfig> {
+    for h in config.harnesses {
+        if h.name == name {
+            return .Some(h.clone())
+        }
+    }
+    .None
+}
+
+/// Look up a configured permission policy by profile name.
+pub fn VeinConfig.find_permission_policy(config: VeinConfig, profile: str) -> Option<PermissionPolicy> {
+    for p in config.permissions {
+        if p.profile == profile {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}

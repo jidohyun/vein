@@ -1,0 +1,796 @@
+namespace vein
+
+/// Error raised by harness runtime execution or outbound messenger delivery.
+@derive(std.Eq, std.Show)
+pub enum RuntimeError {
+    HarnessNotFound { name: str },
+    HarnessFailed { message: str },
+    Transition { message: str },
+    Journal { message: str },
+    PrePostRejected { reason: str },
+    ChannelFailed { message: str },
+}
+
+/// Formats a `RuntimeError` into a concise diagnostic string.
+pub fn RuntimeError.describe(err: RuntimeError) -> str {
+    match err {
+        .HarnessNotFound { name } => "harness '${name}' is not configured",
+        .HarnessFailed { message } => message.clone(),
+        .Transition { message } => message.clone(),
+        .Journal { message } => message.clone(),
+        .PrePostRejected { reason } => "pre_post rejected reply: ${reason}",
+        .ChannelFailed { message } => message.clone(),
+    }
+}
+
+/// Recorded outbound reply captured when running in `--dry-run` or local sink mode.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DryRunReply {
+    pub channel_id: str,
+    pub thread_id: str,
+    pub lane_id: str,
+    pub text: str,
+    pub transformed: bool,
+}
+
+/// Structured result of outbound reply delivery (`messenger_reply`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DeliveryResult {
+    pub channel_id: str,
+    pub thread_id: str,
+    pub lane_id: str,
+    pub text: str,
+    pub transformed: bool,
+    pub platform: str,
+    pub message_id: str,
+}
+
+/// Wrapping `std.sys.Env` layer that injects `VEIN_SOCKET` into spawned harness environments
+/// without mutating global process state or modifying `pkg/vein_harness`.
+pub layer WithSocketEnv(socket_path: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "VEIN_SOCKET" && !socket_path.is_empty() {
+            return .Some(socket_path.clone())
+        }
+        std.sys.Env.var(name)
+    }
+
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "VEIN_SOCKET" && !socket_path.is_empty() {
+            return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(socket_path)))
+        }
+        std.sys.Env.var_bytes(name)
+    }
+
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let base: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+        if socket_path.is_empty() {
+            return base
+        }
+        let out: Vec<std.sys.EnvEntryBytes> = Vec.with_capacity(base.len() + 1u64)
+        for entry in move base {
+            let k_str: str = std.text.from_utf8_lossy(entry.key.view_of())
+            if k_str != "VEIN_SOCKET" {
+                out.push(move entry)
+            }
+        }
+        out.push(std.sys.EnvEntryBytes {
+            key: std.bytes.Bytes.from_vec(std.bytes.of_str("VEIN_SOCKET")),
+            value: std.bytes.Bytes.from_vec(std.bytes.of_str(socket_path)),
+        })
+        out
+    }
+
+    fn arg(i: u64) -> Option<str> {
+        std.sys.Env.arg(i)
+    }
+
+    fn arg0_bytes() -> Option<std.bytes.Bytes> {
+        std.sys.Env.arg0_bytes()
+    }
+
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        std.sys.Env.arg_bytes(i)
+    }
+
+    fn hostname() -> str fails { std.sys.IoError } {
+        std.sys.Env.hostname()?
+    }
+}
+
+priv fn preset_base_profile(h: vein_core.HarnessConfig) -> vein_harness.HarnessProfile {
+    if h.kind == "acp" {
+        let default_cmd: str = if h.preset == "mori" { "mori" } else if h.preset == "agy" { "agy" } else { h.command.clone() }
+        let default_args: Vec<str> = if h.preset == "agy" || h.preset == "mori" { ["acp"] } else { [] }
+        let default_strip: Vec<str> = if h.preset == "agy" {
+            ["SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"]
+        } else {
+            []
+        }
+        return vein_harness.HarnessProfile {
+            name: h.name.clone(),
+            kind: vein_harness.HarnessKind.Acp,
+            command: default_cmd,
+            args: default_args,
+            env_strip: default_strip,
+            preset: h.preset.clone(),
+        }
+    }
+    if h.preset == "agy" {
+        return vein_harness.preset_agy()
+    }
+    if h.preset == "claude" {
+        return vein_harness.preset_claude()
+    }
+    if h.preset == "codex" {
+        return vein_harness.preset_codex()
+    }
+    if h.preset == "omo" {
+        return vein_harness.preset_omo()
+    }
+    vein_harness.HarnessProfile {
+        name: h.name.clone(),
+        kind: vein_harness.HarnessKind.CliNdjson,
+        command: h.command.clone(),
+        args: h.args.clone(),
+        resume_args: h.resume_args.clone(),
+        preset: h.preset.clone(),
+    }
+}
+
+/// Optional per-lane overrides applied on top of a configured `HarnessConfig`.
+@derive(std.Eq, std.Show)
+pub struct HarnessOverrides {
+    pub model: str = "",
+    pub thought_level: str = "",
+    pub mode: str = "",
+}
+
+/// Routing destination for an outbound messenger reply.
+@derive(std.Eq, std.Show)
+pub struct ReplyTarget {
+    pub channel_id: str,
+    pub thread_id: str = "",
+    pub lane_id: str = "",
+}
+
+/// Resolves a configured harness (plus optional lane overrides) into a `vein_harness.HarnessProfile`.
+pub fn resolve_harness_profile(
+    cfg: vein_core.VeinConfig,
+    harness_name: str,
+    overrides: HarnessOverrides,
+) -> vein_harness.HarnessProfile fails { RuntimeError } {
+    let h_cfg: vein_core.HarnessConfig = match cfg.find_harness(harness_name) {
+        .Some(found) => found,
+        .None => {
+            if harness_name == "agy" {
+                vein_core.HarnessConfig { name: "agy", kind: "acp", preset: "agy", command: "agy", args: ["acp"] }
+            } else if harness_name == "claude" {
+                vein_core.HarnessConfig { name: "claude", kind: "cli_ndjson", preset: "claude" }
+            } else if harness_name == "codex" {
+                vein_core.HarnessConfig { name: "codex", kind: "cli_ndjson", preset: "codex" }
+            } else if harness_name == "omo" {
+                vein_core.HarnessConfig { name: "omo", kind: "cli_ndjson", preset: "omo" }
+            } else {
+                fail RuntimeError.HarnessNotFound { name: harness_name.clone() }
+            }
+        },
+    }
+
+    let prof: vein_harness.HarnessProfile = preset_base_profile(h_cfg)
+    prof.name = h_cfg.name.clone()
+    if !h_cfg.command.is_empty() {
+        prof.command = h_cfg.command.clone()
+    }
+    if !h_cfg.args.is_empty() {
+        prof.args = h_cfg.args.clone()
+    }
+    if !h_cfg.resume_args.is_empty() {
+        prof.resume_args = h_cfg.resume_args.clone()
+    }
+    if !h_cfg.env_strip.is_empty() {
+        prof.env_strip = h_cfg.env_strip.clone()
+    }
+    if !h_cfg.session_dir.is_empty() {
+        prof.session_dir = .Some(h_cfg.session_dir.clone())
+    }
+    let effective_model: str = if !overrides.model.is_empty() { overrides.model.clone() } else { h_cfg.model }
+    if !effective_model.is_empty() {
+        prof.model = .Some(effective_model)
+    }
+    let effective_thought: str = if !overrides.thought_level.is_empty() { overrides.thought_level.clone() } else { h_cfg.thought_level }
+    if !effective_thought.is_empty() {
+        prof.thought_level = .Some(effective_thought)
+    }
+    let effective_mode: str = if !overrides.mode.is_empty() { overrides.mode.clone() } else { h_cfg.mode }
+    if !effective_mode.is_empty() {
+        prof.mode = .Some(effective_mode)
+    }
+    let idle_s: u64 = if h_cfg.idle_timeout_secs > 0u64 {
+        h_cfg.idle_timeout_secs
+    } else {
+        cfg.idle_timeout_secs
+    }
+    prof.idle_timeout_ms = idle_s * 1_000u64
+    prof
+}
+
+priv fn tool_matches_list(prompt: vein_harness.PermissionPrompt, patterns: [str]) -> bool {
+    for pat in patterns {
+        if pat.is_empty() {
+            continue
+        }
+        if pat == "*"
+            || prompt.title == pat
+            || prompt.kind == pat
+            || prompt.title.starts_with(pat)
+            || prompt.title.contains(pat)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates static `PermissionPolicy` plus optional deterministic `on_permission` hook.
+/// Strictly fail-closed: any unresolved `"ask"` without owner approval or any hook error returns `false` (deny).
+pub fn evaluate_permission_decision(
+    cfg: vein_core.VeinConfig,
+    lane_id: str,
+    cwd: str,
+    permission_profile: str,
+    prompt: vein_harness.PermissionPrompt,
+    pre_approved: Option<bool>,
+) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // 1. Static policy check
+    let static_decision: str = "ask"
+    let explicitly_denied: bool = false
+    if !permission_profile.is_empty() {
+        if cfg.find_permission_policy(permission_profile) is .Some(policy) {
+            if tool_matches_list(prompt, policy.deny_tools) {
+                static_decision = "deny"
+                explicitly_denied = true
+            } else if tool_matches_list(prompt, policy.ask_tools) {
+                static_decision = "ask"
+            } else if tool_matches_list(prompt, policy.allow_tools) {
+                static_decision = "allow"
+            } else {
+                static_decision = policy.default_decision.clone()
+                if policy.role == "readonly" && static_decision == "allow" {
+                    static_decision = "deny"
+                }
+            }
+        }
+    }
+
+    if explicitly_denied {
+        return false
+    }
+
+    // 2. Deterministic on_permission hook (fail-closed)
+    let decision: str = static_decision
+    if cfg.hooks.on_permission is .Some(hook_spec) {
+        let cmd: Vec<str> = [hook_spec.command.clone()]
+        for a in hook_spec.args {
+            cmd.push(a.clone())
+        }
+        let opts: Vec<vein_hooks.PermissionOptionInfo> = []
+        for opt in prompt.options {
+            opts.push(vein_hooks.PermissionOptionInfo {
+                option_id: opt.option_id.clone(),
+                kind: opt.kind.clone(),
+                name: opt.name.clone(),
+            })
+        }
+        let hook_req = vein_hooks.PermissionHookRequest {
+            lane_id: lane_id.clone(),
+            session_id: prompt.session_id.clone(),
+            tool_call_id: prompt.tool_call_id.clone(),
+            tool_name: prompt.title.clone(),
+            kind: prompt.kind.clone(),
+            title: prompt.title.clone(),
+            locations: prompt.locations.clone(),
+            raw_input_json: prompt.raw_input_json.clone(),
+            options: move opts,
+        }
+        let hook_cwd: str = if !cwd.is_empty() { cwd } else { cfg.lead.cwd }
+        let outcome = vein_hooks.run_on_permission(cmd, hook_cwd, hook_req, hook_spec.timeout_ms)
+        match outcome {
+            .Allow { .. } => {
+                decision = "allow"
+            },
+            .Deny { .. } => {
+                return false
+            },
+            .Ask { .. } => {
+                decision = "ask"
+            },
+        }
+    }
+
+    if decision == "allow" {
+        return true
+    }
+    if decision == "deny" {
+        return false
+    }
+    // decision == "ask": honor explicit owner approval if present, otherwise fail-closed deny
+    match pre_approved {
+        .Some(true) => true,
+        _ => false,
+    }
+}
+
+/// Maps a boolean allow/deny decision to an ACP `PermissionChoice`.
+pub fn permission_choice_from_bool(prompt: vein_harness.PermissionPrompt, allow: bool) -> vein_harness.PermissionChoice {
+    if allow {
+        let opt_id: str = match prompt.find_option_by_kind("allow_once") {
+            .Some(id) => id,
+            .None => {
+                if !prompt.options.is_empty() {
+                    prompt.options[0u64].option_id.clone()
+                } else {
+                    "allow_once"
+                }
+            },
+        }
+        vein_harness.PermissionChoice.allow_once(opt_id)
+    } else {
+        match prompt.find_option_by_kind("reject_once") {
+            .Some(id) => vein_harness.PermissionChoice.reject_once(id),
+            .None => vein_harness.PermissionChoice.cancelled(),
+        }
+    }
+}
+
+/// Applies one formal TLA+ action to `state` and durably appends it to `writer`.
+pub fn apply_and_journal(
+    mut state: vein_core.EngineState,
+    writer: vein_journal.JournalWriter,
+    action: vein_core.Action,
+) needs { std.sys.Fs, std.sys.Clock } fails { RuntimeError } {
+    vein_core.apply(mut state, action) catch {
+        e => fail RuntimeError.Transition { message: "${e.action}: ${e.message}" }
+    }
+    writer.append_action_now(state, action) catch {
+        e => fail RuntimeError.Journal { message: "journal append failed: ${e}" }
+    }
+}
+
+priv struct AcpTurnSync {
+    state: vein_core.EngineState,
+    pre_perm_tools: Set<str>,
+    transition_err: Option<RuntimeError>,
+}
+
+/// Executes a single worker lane turn against either an ACP or CLI/NDJSON harness,
+/// injecting `VEIN_SOCKET` into child env, enforcing `PermissionPolicy` + `on_permission`,
+/// and pairing `RequestPermission -> ApprovePermission -> ExecApprovedTool -> FinishApprovedTool`
+/// safely even when an ACP server emits `tool_call` before `session/request_permission`.
+pub fn execute_lane_harness_turn(
+    cfg: vein_core.VeinConfig,
+    socket_path: str,
+    lane_id: str,
+    rec: vein_core.LaneRecord,
+    prompt_text: str,
+    mut state: vein_core.EngineState,
+    writer: vein_journal.JournalWriter,
+    pending_approvals: Map<str, Option<bool>>,
+) -> vein_harness.TurnOutput needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { RuntimeError } {
+    let profile = resolve_harness_profile(
+        cfg,
+        rec.harness,
+        HarnessOverrides {
+            model: rec.model.clone(),
+            thought_level: rec.thought_level.clone(),
+            mode: rec.mode.clone(),
+        },
+    )?
+    let turn_timeout_ms: u64 = if profile.idle_timeout_ms > 0u64 {
+        profile.idle_timeout_ms
+    } else {
+        120_000u64
+    }
+    let cwd: str = if !rec.cwd.is_empty() { rec.cwd.clone() } else { cfg.lead.cwd.clone() }
+    let existing_sid: Option<str> = if rec.session_id.is_empty() { .None } else { .Some(rec.session_id.clone()) }
+
+    provide { WithSocketEnv(socket_path.clone()) } {
+        match profile.kind {
+            vein_harness.HarnessKind.CliNdjson => {
+                let out = vein_harness.run_cli_turn(
+                    profile,
+                    cwd,
+                    existing_sid,
+                    prompt_text,
+                    turn_timeout_ms,
+                ) catch {
+                    e => fail RuntimeError.HarnessFailed { message: "cli harness '${rec.harness}' failed: ${e}" }
+                }
+                return out
+            },
+            vein_harness.HarnessKind.Acp => {
+                let client: vein_harness.AcpClient = match existing_sid {
+                    .Some(sid) => vein_harness.AcpClient.with_session_id(profile, cwd, sid),
+                    .None => vein_harness.AcpClient.new(profile, cwd),
+                }
+                let st_copy: vein_core.EngineState = std.mem.replace(mut state, vein_core.EngineState.empty(cfg.max_queue))
+                let turn_sync = std.sync.Mutex.new(AcpTurnSync {
+                    state: move st_copy,
+                    pre_perm_tools: Set.new(),
+                    transition_err: .None,
+                })
+
+                let prompt_res: Result<vein_harness.TurnOutput, vein_harness.HarnessError> = try {
+                    client.prompt(
+                        prompt_text,
+                        turn_timeout_ms,
+                        |perm_prompt: vein_harness.PermissionPrompt| -> vein_harness.PermissionChoice {
+                            turn_sync.with(|mut ts: AcpTurnSync| -> vein_harness.PermissionChoice {
+                                // If a previous approved tool did not send a terminal update before a new
+                                // permission request, close out ExecApprovedTool -> FinishApprovedTool cleanly.
+                                if ts.state.lanes.get_view(lane_id) is .Some(cur) {
+                                    if cur.perm == vein_core.PermState.Approved {
+                                        if !cur.exec {
+                                            let r1: Result<(), RuntimeError> = try {
+                                                apply_and_journal(mut ts.state, writer, vein_core.Action.ExecApprovedTool(lane_id.clone()))?
+                                            }
+                                            if r1 is .Err(e) {
+                                                ts.transition_err = .Some(e)
+                                            }
+                                        }
+                                        let r2: Result<(), RuntimeError> = try {
+                                            apply_and_journal(mut ts.state, writer, vein_core.Action.FinishApprovedTool(lane_id.clone()))?
+                                        }
+                                        if r2 is .Err(e) {
+                                            ts.transition_err = .Some(e)
+                                        }
+                                    }
+                                }
+
+                                let req_res: Result<(), RuntimeError> = try {
+                                    apply_and_journal(mut ts.state, writer, vein_core.Action.RequestPermission(lane_id.clone()))?
+                                }
+                                if req_res is .Err(e) {
+                                    ts.transition_err = .Some(e)
+                                    return permission_choice_from_bool(perm_prompt, false)
+                                }
+
+                                let pre_approved: Option<bool> = match pending_approvals.lookup(perm_prompt.tool_call_id) {
+                                    .Some(opt_b) => opt_b,
+                                    .None => .None,
+                                }
+                                let allow: bool = evaluate_permission_decision(
+                                    cfg,
+                                    lane_id,
+                                    cwd,
+                                    rec.permission_profile,
+                                    perm_prompt,
+                                    pre_approved,
+                                )
+
+                                if allow {
+                                    let app_res: Result<(), RuntimeError> = try {
+                                        apply_and_journal(mut ts.state, writer, vein_core.Action.ApprovePermission(lane_id.clone()))?
+                                    }
+                                    if app_res is .Err(e) {
+                                        ts.transition_err = .Some(e)
+                                        return permission_choice_from_bool(perm_prompt, false)
+                                    }
+                                    // Handle ACP servers that emit tool_call BEFORE session/request_permission:
+                                    // enter ExecApprovedTool immediately upon approval if tool_call already arrived.
+                                    if !perm_prompt.tool_call_id.is_empty() && ts.pre_perm_tools.contains(perm_prompt.tool_call_id) {
+                                        let ex_res: Result<(), RuntimeError> = try {
+                                            apply_and_journal(mut ts.state, writer, vein_core.Action.ExecApprovedTool(lane_id.clone()))?
+                                        }
+                                        if ex_res is .Err(e) {
+                                            ts.transition_err = .Some(e)
+                                        }
+                                    }
+                                } else {
+                                    let deny_res: Result<(), RuntimeError> = try {
+                                        apply_and_journal(mut ts.state, writer, vein_core.Action.DenyPermission(lane_id.clone()))?
+                                    }
+                                    if deny_res is .Err(e) {
+                                        ts.transition_err = .Some(e)
+                                    }
+                                }
+
+                                permission_choice_from_bool(perm_prompt, allow)
+                            })
+                        },
+                        |ev: vein_harness.AcpLifecycleEvent| -> () {
+                            turn_sync.with(|mut ts: AcpTurnSync| -> () {
+                                match ev {
+                                    .ToolExecStarted { tool_call_id, .. } => {
+                                        if ts.state.lanes.get_view(lane_id) is .Some(cur) {
+                                            if cur.perm == vein_core.PermState.Approved && !cur.exec {
+                                                let ex_res: Result<(), RuntimeError> = try {
+                                                    apply_and_journal(mut ts.state, writer, vein_core.Action.ExecApprovedTool(lane_id.clone()))?
+                                                }
+                                                if ex_res is .Err(e) {
+                                                    ts.transition_err = .Some(e)
+                                                }
+                                            } else if !tool_call_id.is_empty() {
+                                                let _ = ts.pre_perm_tools.insert(tool_call_id.clone())
+                                            }
+                                        }
+                                    },
+                                    .ToolExecFinished { .. } => {
+                                        if ts.state.lanes.get_view(lane_id) is .Some(cur) {
+                                            if cur.perm == vein_core.PermState.Approved {
+                                                if !cur.exec {
+                                                    let ex_res: Result<(), RuntimeError> = try {
+                                                        apply_and_journal(mut ts.state, writer, vein_core.Action.ExecApprovedTool(lane_id.clone()))?
+                                                    }
+                                                    if ex_res is .Err(e) {
+                                                        ts.transition_err = .Some(e)
+                                                    }
+                                                }
+                                                let fin_res: Result<(), RuntimeError> = try {
+                                                    apply_and_journal(mut ts.state, writer, vein_core.Action.FinishApprovedTool(lane_id.clone()))?
+                                                }
+                                                if fin_res is .Err(e) {
+                                                    ts.transition_err = .Some(e)
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .TextDelta { .. } | .PermissionRequested { .. } => (),
+                                }
+                            })
+                        },
+                    )?
+                }
+
+                // Always suspend/close ACP child after turn for zero idle tax; session_id is persisted in snapshot.
+                vein_harness.AcpClient.close(move client)
+
+                let final_sync = std.sync.Mutex.into_inner(move turn_sync)
+                state = move final_sync.state
+
+                // Guarantee lane.exec == false and lane.perm != Pending before returning to FinishLaneTurn.
+                if state.lanes.get_view(lane_id) is .Some(cur) {
+                    if cur.exec {
+                        apply_and_journal(mut state, writer, vein_core.Action.FinishApprovedTool(lane_id.clone()))?
+                    } else if cur.perm == vein_core.PermState.Pending {
+                        apply_and_journal(mut state, writer, vein_core.Action.DenyPermission(lane_id.clone()))?
+                    }
+                }
+
+                if final_sync.transition_err is .Some(te) {
+                    fail te
+                }
+                match prompt_res {
+                    .Ok(out) => return out,
+                    .Err(e) => fail RuntimeError.HarnessFailed { message: "acp harness '${rec.harness}' failed: ${e}" },
+                }
+            },
+        }
+    }
+}
+
+/// Executes a Lead session turn with `VEIN_SOCKET` injected so Lead can call `vein` CLI / `vein mcp`.
+pub fn execute_lead_harness_turn(
+    cfg: vein_core.VeinConfig,
+    socket_path: str,
+    session_id: str,
+    prompt_text: str,
+) -> vein_harness.TurnOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { RuntimeError } {
+    let profile = resolve_harness_profile(
+        cfg,
+        cfg.lead.harness,
+        HarnessOverrides {
+            model: cfg.lead.model.clone(),
+            thought_level: cfg.lead.thought_level.clone(),
+            mode: cfg.lead.mode.clone(),
+        },
+    )?
+    let turn_timeout_ms: u64 = if profile.idle_timeout_ms > 0u64 {
+        profile.idle_timeout_ms
+    } else {
+        120_000u64
+    }
+    let cwd: str = cfg.lead.cwd.clone()
+    let existing_sid: Option<str> = if session_id.is_empty() { .None } else { .Some(session_id.clone()) }
+
+    provide { WithSocketEnv(socket_path.clone()) } {
+        match profile.kind {
+            vein_harness.HarnessKind.CliNdjson => {
+                let out = vein_harness.run_cli_turn(
+                    profile,
+                    cwd,
+                    existing_sid,
+                    prompt_text,
+                    turn_timeout_ms,
+                ) catch {
+                    e => fail RuntimeError.HarnessFailed { message: "lead cli harness failed: ${e}" }
+                }
+                return out
+            },
+            vein_harness.HarnessKind.Acp => {
+                let client: vein_harness.AcpClient = match existing_sid {
+                    .Some(sid) => vein_harness.AcpClient.with_session_id(profile, cwd, sid),
+                    .None => vein_harness.AcpClient.new(profile, cwd),
+                }
+                let res: Result<vein_harness.TurnOutput, vein_harness.HarnessError> = try {
+                    client.prompt(
+                        prompt_text,
+                        turn_timeout_ms,
+                        |perm_prompt: vein_harness.PermissionPrompt| -> vein_harness.PermissionChoice {
+                            let allow = evaluate_permission_decision(
+                                cfg,
+                                "lead",
+                                cwd,
+                                cfg.lead.permission_profile,
+                                perm_prompt,
+                                .None,
+                            )
+                            permission_choice_from_bool(perm_prompt, allow)
+                        },
+                        |_ev: vein_harness.AcpLifecycleEvent| -> () { () },
+                    )?
+                }
+                vein_harness.AcpClient.close(move client)
+                match res {
+                    .Ok(out) => return out,
+                    .Err(e) => fail RuntimeError.HarnessFailed { message: "lead acp harness failed: ${e}" },
+                }
+            },
+        }
+    }
+}
+
+priv fn find_target_channel(cfg: vein_core.VeinConfig, channel_id: str) -> Option<vein_core.ChannelConfig> {
+    let fallback: Option<vein_core.ChannelConfig> = .None
+    for ch in cfg.channels {
+        if !ch.enabled {
+            continue
+        }
+        if ch.allowed_channels.is_empty() {
+            if fallback.is_none() {
+                fallback = .Some(ch.clone())
+            }
+        } else {
+            for allowed in ch.allowed_channels {
+                if allowed == channel_id {
+                    return .Some(ch.clone())
+                }
+            }
+        }
+    }
+    fallback
+}
+
+/// Runs `pre_post` hook (if configured) and delivers an outbound reply to Slack/Discord REST
+/// or records it in `dry_run_replies` when running in `--dry-run` or local mode.
+pub fn deliver_outbound_reply(
+    cfg: vein_core.VeinConfig,
+    dry_run: bool,
+    mut dry_run_replies: Vec<DryRunReply>,
+    target: ReplyTarget,
+    text: str,
+) -> DeliveryResult needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock } fails { RuntimeError } {
+    let final_text: str = text.clone()
+    let transformed: bool = false
+
+    if cfg.hooks.pre_post is .Some(hook_spec) {
+        let cmd: Vec<str> = [hook_spec.command.clone()]
+        for a in hook_spec.args {
+            cmd.push(a.clone())
+        }
+        let req = vein_hooks.PrePostRequest {
+            channel_id: target.channel_id.clone(),
+            thread_id: target.thread_id.clone(),
+            lane_id: target.lane_id.clone(),
+            text: text.clone(),
+        }
+        let outcome = vein_hooks.run_pre_post(cmd, cfg.lead.cwd, req, hook_spec.timeout_ms)
+        match outcome {
+            .Allow { text: out_text, transformed: changed } => {
+                final_text = out_text
+                transformed = changed
+            },
+            .Reject { reason } => fail RuntimeError.PrePostRejected { reason },
+        }
+    }
+
+    if dry_run {
+        dry_run_replies.push(DryRunReply {
+            channel_id: target.channel_id.clone(),
+            thread_id: target.thread_id.clone(),
+            lane_id: target.lane_id.clone(),
+            text: final_text.clone(),
+            transformed,
+        })
+        return DeliveryResult {
+            channel_id: target.channel_id.clone(),
+            thread_id: target.thread_id.clone(),
+            lane_id: target.lane_id.clone(),
+            text: final_text,
+            transformed,
+            platform: "dry_run",
+            message_id: "dry-${dry_run_replies.len()}",
+        }
+    }
+
+    let ch_opt: Option<vein_core.ChannelConfig> = find_target_channel(cfg, target.channel_id)
+    let .Some(ch) = ch_opt else {
+        dry_run_replies.push(DryRunReply {
+            channel_id: target.channel_id.clone(),
+            thread_id: target.thread_id.clone(),
+            lane_id: target.lane_id.clone(),
+            text: final_text.clone(),
+            transformed,
+        })
+        return DeliveryResult {
+            channel_id: target.channel_id.clone(),
+            thread_id: target.thread_id.clone(),
+            lane_id: target.lane_id.clone(),
+            text: final_text,
+            transformed,
+            platform: "local",
+            message_id: "local-${dry_run_replies.len()}",
+        }
+    }
+
+    let bot_token: str = if !ch.bot_token_env.is_empty() {
+        std.sys.Env.var(ch.bot_token_env) ?? ""
+    } else {
+        ""
+    }
+    if bot_token.is_empty() {
+        fail RuntimeError.ChannelFailed {
+            message: "channel '${ch.name}' missing bot token in env '${ch.bot_token_env}'",
+        }
+    }
+
+    let outbound = vein_channel.OutboundReply {
+        channel_id: target.channel_id.clone(),
+        thread_id: target.thread_id.clone(),
+        text: final_text.clone(),
+    }
+    if ch.platform == "slack" {
+        let app_token: str = if !ch.app_token_env.is_empty() {
+            std.sys.Env.var(ch.app_token_env) ?? ""
+        } else {
+            ""
+        }
+        let scfg = vein_channel.SlackConfig {
+            bot_token,
+            app_token,
+            bot_user_id: ch.bot_user_id.clone(),
+        }
+        let msg_ts = vein_channel.slack_post_message(scfg, outbound) catch {
+            e => fail RuntimeError.ChannelFailed { message: "slack_post_message failed: ${e}" }
+        }
+        return DeliveryResult {
+            channel_id: target.channel_id.clone(),
+            thread_id: target.thread_id.clone(),
+            lane_id: target.lane_id.clone(),
+            text: final_text,
+            transformed,
+            platform: "slack",
+            message_id: msg_ts,
+        }
+    }
+    if ch.platform == "discord" {
+        let dcfg = vein_channel.DiscordConfig {
+            bot_token,
+            bot_user_id: ch.bot_user_id.clone(),
+            intents: ch.intents,
+        }
+        let msg_id = vein_channel.discord_post_message(dcfg, outbound) catch {
+            e => fail RuntimeError.ChannelFailed { message: "discord_post_message failed: ${e}" }
+        }
+        return DeliveryResult {
+            channel_id: target.channel_id.clone(),
+            thread_id: target.thread_id.clone(),
+            lane_id: target.lane_id.clone(),
+            text: final_text,
+            transformed,
+            platform: "discord",
+            message_id: msg_id,
+        }
+    }
+    fail RuntimeError.ChannelFailed { message: "unsupported channel platform '${ch.platform}'" }
+}

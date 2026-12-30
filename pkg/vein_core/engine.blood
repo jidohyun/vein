@@ -1,0 +1,527 @@
+namespace vein_core
+
+priv fn err_daemon(action: str, msg: str) -> TransitionError {
+    TransitionError {
+        action: action.clone(),
+        lane_id: .None,
+        message: msg.clone(),
+    }
+}
+
+priv fn err_lane(action: str, lane_id: str, msg: str) -> TransitionError {
+    TransitionError {
+        action: action.clone(),
+        lane_id: .Some(lane_id.clone()),
+        message: msg.clone(),
+    }
+}
+
+priv fn require_running(state: EngineState, action: str, lane_opt: Option<str>) fails { TransitionError } {
+    if state.daemon_state != DaemonState.Running {
+        fail TransitionError {
+            action: action.clone(),
+            lane_id: lane_opt.clone(),
+            message: "daemon must be Running",
+        }
+    }
+}
+
+priv fn get_existing_lane(state: EngineState, action: str, lane_id: str) -> LaneRecord fails { TransitionError } {
+    match state.lanes.lookup(lane_id) {
+        .Some(rec) => rec,
+        .None => fail err_lane(action, lane_id, "lane does not exist"),
+    }
+}
+
+/// Apply one of the 24 `spec/Vein.tla` actions to `state`, enforcing every guard.
+/// On failure, `state` is not modified.
+pub fn apply(mut state: EngineState, action: Action) fails { TransitionError } {
+    match action {
+        .LeadEnqueue => {
+            require_running(state, "LeadEnqueue", .None)?
+            if state.lead_queue >= state.max_queue {
+                fail err_daemon("LeadEnqueue", "lead queue is full")
+            }
+            state.lead_queue = state.lead_queue + 1u64
+            state.seq = state.seq + 1u64
+        },
+        .LeadStartTurn => {
+            require_running(state, "LeadStartTurn", .None)?
+            if state.lead_active_turn != 0u64 {
+                fail err_daemon("LeadStartTurn", "lead already has an active turn")
+            }
+            if state.lead_queue == 0u64 {
+                fail err_daemon("LeadStartTurn", "lead queue is empty")
+            }
+            state.lead_active_turn = 1u64
+            state.lead_queue = state.lead_queue - 1u64
+            state.seq = state.seq + 1u64
+        },
+        .LeadFinishTurn => {
+            require_running(state, "LeadFinishTurn", .None)?
+            if state.lead_active_turn != 1u64 {
+                fail err_daemon("LeadFinishTurn", "lead has no active turn")
+            }
+            state.lead_active_turn = 0u64
+            state.seq = state.seq + 1u64
+        },
+        .LaunchLane(lane_id) => {
+            if lane_id.is_empty() {
+                fail err_daemon("LaunchLane", "lane_id must not be empty")
+            }
+            require_running(state, "LaunchLane", .Some(lane_id.clone()))?
+            let rec = match state.lanes.lookup(lane_id) {
+                .Some(existing) => existing,
+                .None => LaneRecord.unlaunched(),
+            }
+            if rec.state != LaneState.Unlaunched {
+                fail err_lane("LaunchLane", lane_id, "lane must be Unlaunched to launch")
+            }
+            rec.state = LaneState.Active
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .EnqueueLaneMsg(lane_id) => {
+            require_running(state, "EnqueueLaneMsg", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "EnqueueLaneMsg", lane_id)?
+            let allowed = rec.state is .Active | .Paused | .HumanTakeover | .DoneClaimed
+            if !allowed {
+                fail err_lane("EnqueueLaneMsg", lane_id, "cannot enqueue message when lane is Unlaunched or Closed")
+            }
+            if rec.queue >= state.max_queue {
+                fail err_lane("EnqueueLaneMsg", lane_id, "lane queue is full")
+            }
+            rec.queue = rec.queue + 1u64
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .StartLaneTurn(lane_id) => {
+            require_running(state, "StartLaneTurn", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "StartLaneTurn", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("StartLaneTurn", lane_id, "lane must be Active to start a turn")
+            }
+            if rec.active_turn != 0u64 {
+                fail err_lane("StartLaneTurn", lane_id, "lane already has an active turn")
+            }
+            if rec.queue == 0u64 {
+                fail err_lane("StartLaneTurn", lane_id, "lane queue is empty")
+            }
+            if rec.perm != PermState.None {
+                fail err_lane("StartLaneTurn", lane_id, "lane permission state must be None")
+            }
+            if rec.exec {
+                fail err_lane("StartLaneTurn", lane_id, "lane cannot start turn while executing a tool")
+            }
+            rec.active_turn = 1u64
+            rec.queue = rec.queue - 1u64
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .FinishLaneTurn(lane_id) => {
+            require_running(state, "FinishLaneTurn", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "FinishLaneTurn", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("FinishLaneTurn", lane_id, "lane must be Active to finish a turn")
+            }
+            if rec.active_turn != 1u64 {
+                fail err_lane("FinishLaneTurn", lane_id, "lane has no active turn")
+            }
+            if rec.perm == PermState.Pending {
+                fail err_lane("FinishLaneTurn", lane_id, "cannot finish turn while permission is Pending")
+            }
+            if rec.exec {
+                fail err_lane("FinishLaneTurn", lane_id, "cannot finish turn while an approved tool is still executing")
+            }
+            rec.active_turn = 0u64
+            rec.perm = PermState.None
+            rec.exec = false
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .RequestPermission(lane_id) => {
+            require_running(state, "RequestPermission", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "RequestPermission", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("RequestPermission", lane_id, "lane must be Active to request permission")
+            }
+            if rec.active_turn != 1u64 {
+                fail err_lane("RequestPermission", lane_id, "lane must have an active turn")
+            }
+            if !(rec.perm is .None | .Denied) {
+                fail err_lane("RequestPermission", lane_id, "permission state must be None or Denied")
+            }
+            if rec.exec {
+                fail err_lane("RequestPermission", lane_id, "cannot request permission while a tool is executing")
+            }
+            rec.perm = PermState.Pending
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .ApprovePermission(lane_id) => {
+            require_running(state, "ApprovePermission", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "ApprovePermission", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("ApprovePermission", lane_id, "lane must be Active to approve permission")
+            }
+            if rec.active_turn != 1u64 {
+                fail err_lane("ApprovePermission", lane_id, "lane must have an active turn")
+            }
+            if rec.perm != PermState.Pending {
+                fail err_lane("ApprovePermission", lane_id, "permission state must be Pending")
+            }
+            rec.perm = PermState.Approved
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .DenyPermission(lane_id) => {
+            require_running(state, "DenyPermission", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "DenyPermission", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("DenyPermission", lane_id, "lane must be Active to deny permission")
+            }
+            if rec.active_turn != 1u64 {
+                fail err_lane("DenyPermission", lane_id, "lane must have an active turn")
+            }
+            if rec.perm != PermState.Pending {
+                fail err_lane("DenyPermission", lane_id, "permission state must be Pending")
+            }
+            rec.perm = PermState.Denied
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .ExecApprovedTool(lane_id) => {
+            require_running(state, "ExecApprovedTool", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "ExecApprovedTool", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("ExecApprovedTool", lane_id, "lane must be Active to execute tool")
+            }
+            if rec.active_turn != 1u64 {
+                fail err_lane("ExecApprovedTool", lane_id, "lane must have an active turn")
+            }
+            if rec.perm != PermState.Approved {
+                fail err_lane("ExecApprovedTool", lane_id, "tool execution requires Approved permission")
+            }
+            if rec.exec {
+                fail err_lane("ExecApprovedTool", lane_id, "approved tool is already executing")
+            }
+            rec.exec = true
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .FinishApprovedTool(lane_id) => {
+            require_running(state, "FinishApprovedTool", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "FinishApprovedTool", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("FinishApprovedTool", lane_id, "lane must be Active to finish tool execution")
+            }
+            if rec.active_turn != 1u64 {
+                fail err_lane("FinishApprovedTool", lane_id, "lane must have an active turn")
+            }
+            if rec.perm != PermState.Approved {
+                fail err_lane("FinishApprovedTool", lane_id, "permission state must be Approved")
+            }
+            if !rec.exec {
+                fail err_lane("FinishApprovedTool", lane_id, "no approved tool is currently executing")
+            }
+            rec.exec = false
+            rec.perm = PermState.None
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .PauseLane(lane_id) => {
+            require_running(state, "PauseLane", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "PauseLane", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("PauseLane", lane_id, "lane must be Active to pause")
+            }
+            rec.state = LaneState.Paused
+            rec.active_turn = 0u64
+            rec.perm = PermState.None
+            rec.exec = false
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .ResumeLane(lane_id) => {
+            require_running(state, "ResumeLane", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "ResumeLane", lane_id)?
+            if rec.state != LaneState.Paused {
+                fail err_lane("ResumeLane", lane_id, "lane must be Paused to resume")
+            }
+            rec.state = LaneState.Active
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .HumanTakeover(lane_id) => {
+            require_running(state, "HumanTakeover", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "HumanTakeover", lane_id)?
+            if !(rec.state is .Active | .Paused) {
+                fail err_lane("HumanTakeover", lane_id, "lane must be Active or Paused for human takeover")
+            }
+            rec.state = LaneState.HumanTakeover
+            rec.active_turn = 0u64
+            rec.perm = PermState.None
+            rec.exec = false
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .HandBackToDaemon(lane_id) => {
+            require_running(state, "HandBackToDaemon", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "HandBackToDaemon", lane_id)?
+            if rec.state != LaneState.HumanTakeover {
+                fail err_lane("HandBackToDaemon", lane_id, "lane must be in HumanTakeover to hand back")
+            }
+            rec.state = LaneState.Active
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .ClaimDone(lane_id) => {
+            require_running(state, "ClaimDone", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "ClaimDone", lane_id)?
+            if rec.state != LaneState.Active {
+                fail err_lane("ClaimDone", lane_id, "lane must be Active to claim done")
+            }
+            if rec.active_turn != 0u64 {
+                fail err_lane("ClaimDone", lane_id, "cannot claim done with an active turn")
+            }
+            if rec.queue != 0u64 {
+                fail err_lane("ClaimDone", lane_id, "cannot claim done while queued messages remain")
+            }
+            if rec.perm != PermState.None {
+                fail err_lane("ClaimDone", lane_id, "permission state must be None to claim done")
+            }
+            if rec.exec {
+                fail err_lane("ClaimDone", lane_id, "cannot claim done while tool is executing")
+            }
+            rec.state = LaneState.DoneClaimed
+            rec.verified = false
+            rec.close_auth = CloseAuth.None
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .VerifyDonePass(lane_id) => {
+            require_running(state, "VerifyDonePass", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "VerifyDonePass", lane_id)?
+            if rec.state != LaneState.DoneClaimed {
+                fail err_lane("VerifyDonePass", lane_id, "lane must be DoneClaimed to verify")
+            }
+            if rec.verified {
+                fail err_lane("VerifyDonePass", lane_id, "lane is already verified")
+            }
+            rec.verified = true
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .VerifyDoneFail(lane_id) => {
+            require_running(state, "VerifyDoneFail", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "VerifyDoneFail", lane_id)?
+            if rec.state != LaneState.DoneClaimed {
+                fail err_lane("VerifyDoneFail", lane_id, "lane must be DoneClaimed to fail verification")
+            }
+            if rec.verified {
+                fail err_lane("VerifyDoneFail", lane_id, "lane is already verified")
+            }
+            rec.state = LaneState.Active
+            rec.verified = false
+            rec.close_auth = CloseAuth.None
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .ObjectDone(lane_id) => {
+            require_running(state, "ObjectDone", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "ObjectDone", lane_id)?
+            if rec.state != LaneState.DoneClaimed {
+                fail err_lane("ObjectDone", lane_id, "lane must be DoneClaimed to object")
+            }
+            rec.state = LaneState.Active
+            rec.verified = false
+            rec.close_auth = CloseAuth.None
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .ApproveClose(lane_id) => {
+            require_running(state, "ApproveClose", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "ApproveClose", lane_id)?
+            if rec.state != LaneState.DoneClaimed {
+                fail err_lane("ApproveClose", lane_id, "lane must be DoneClaimed to approve close")
+            }
+            if !rec.verified {
+                fail err_lane("ApproveClose", lane_id, "lane must pass verify_done before closing")
+            }
+            if rec.queue != 0u64 {
+                fail err_lane("ApproveClose", lane_id, "cannot close lane while queued messages remain")
+            }
+            rec.state = LaneState.Closed
+            rec.close_auth = CloseAuth.Approved
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .ObjectionTimeoutClose(lane_id) => {
+            require_running(state, "ObjectionTimeoutClose", .Some(lane_id.clone()))?
+            let rec = get_existing_lane(state, "ObjectionTimeoutClose", lane_id)?
+            if rec.state != LaneState.DoneClaimed {
+                fail err_lane("ObjectionTimeoutClose", lane_id, "lane must be DoneClaimed for timeout close")
+            }
+            if !rec.verified {
+                fail err_lane("ObjectionTimeoutClose", lane_id, "lane must pass verify_done before timeout close")
+            }
+            if rec.queue != 0u64 {
+                fail err_lane("ObjectionTimeoutClose", lane_id, "cannot close lane while queued messages remain")
+            }
+            rec.state = LaneState.Closed
+            rec.close_auth = CloseAuth.Timeout
+            state.lanes.insert(lane_id.clone(), move rec)
+            state.seq = state.seq + 1u64
+        },
+        .DaemonCrash => {
+            require_running(state, "DaemonCrash", .None)?
+            state.daemon_state = DaemonState.Crashed
+            state.lead_active_turn = 0u64
+            let ids = state.sorted_lane_ids()
+            for lane_id in ids {
+                if state.lanes.lookup(lane_id) is .Some(rec) {
+                    rec.active_turn = 0u64
+                    rec.perm = PermState.None
+                    rec.exec = false
+                    state.lanes.insert(lane_id.clone(), move rec)
+                }
+            }
+            state.seq = state.seq + 1u64
+        },
+        .DaemonRecover => {
+            if state.daemon_state != DaemonState.Crashed {
+                fail err_daemon("DaemonRecover", "daemon must be Crashed to recover")
+            }
+            state.daemon_state = DaemonState.Running
+            state.seq = state.seq + 1u64
+        },
+    }
+}
+
+/// Update non-TLA+ runtime metadata for an existing lane (corresponds to a TLA+ stuttering step).
+pub fn set_lane_metadata(
+    mut state: EngineState,
+    lane_id: str,
+    metadata: LaneMetadata,
+) fails { TransitionError } {
+    let rec = get_existing_lane(state, "SetLaneMetadata", lane_id)?
+    rec.harness = metadata.harness.clone()
+    rec.cwd = metadata.cwd.clone()
+    rec.channel_id = metadata.channel_id.clone()
+    rec.thread_id = metadata.thread_id.clone()
+    rec.permission_profile = metadata.permission_profile.clone()
+    rec.model = metadata.model.clone()
+    rec.thought_level = metadata.thought_level.clone()
+    rec.mode = metadata.mode.clone()
+    state.lanes.insert(lane_id.clone(), move rec)
+}
+
+/// Update persisted harness session ID on an existing lane without altering TLA+ variables.
+pub fn set_lane_session_id(mut state: EngineState, lane_id: str, session_id: str) fails { TransitionError } {
+    let rec = get_existing_lane(state, "SetLaneSessionId", lane_id)?
+    rec.session_id = session_id.clone()
+    state.lanes.insert(lane_id.clone(), move rec)
+}
+
+/// Record diagnostic reason/evidence metadata on an existing lane without altering TLA+ variables.
+pub fn set_lane_notes(mut state: EngineState, lane_id: str, reason: str, evidence: str) fails { TransitionError } {
+    let rec = get_existing_lane(state, "SetLaneNotes", lane_id)?
+    rec.last_reason = reason.clone()
+    rec.last_evidence = evidence.clone()
+    state.lanes.insert(lane_id.clone(), move rec)
+}
+
+priv fn inv_err(inv: str, lane_opt: Option<str>, msg: str) -> InvariantViolation {
+    InvariantViolation {
+        invariant: inv.clone(),
+        lane_id: lane_opt.clone(),
+        message: msg.clone(),
+    }
+}
+
+/// Verify all 6 safety invariants from `spec/Vein.tla` on `state`.
+pub fn check_invariants(state: EngineState) fails { InvariantViolation } {
+    // 1. TypeOK
+    if state.lead_active_turn > 1u64 {
+        fail inv_err("TypeOK", .None, "lead_active_turn must be 0 or 1")
+    }
+    if state.lead_queue > state.max_queue {
+        fail inv_err("TypeOK", .None, "lead_queue exceeds max_queue")
+    }
+
+    // 2. SingleActiveTurn (lead portion)
+    if state.daemon_state == DaemonState.Crashed && state.lead_active_turn != 0u64 {
+        fail inv_err("SingleActiveTurn", .None, "lead_active_turn must be 0 when daemon is Crashed")
+    }
+
+    // 6. CrashRecoverable (lead portion)
+    if state.daemon_state == DaemonState.Crashed && state.lead_active_turn != 0u64 {
+        fail inv_err("CrashRecoverable", .None, "lead_active_turn must be 0 when daemon is Crashed")
+    }
+
+    let ids = state.sorted_lane_ids()
+    for lane_id in ids {
+        let .Some(rec) = state.lanes.get_view(lane_id) else {
+            continue
+        }
+
+        // 1. TypeOK (lane portion)
+        if rec.active_turn > 1u64 {
+            fail inv_err("TypeOK", .Some(lane_id.clone()), "lane active_turn must be 0 or 1")
+        }
+        if rec.queue > state.max_queue {
+            fail inv_err("TypeOK", .Some(lane_id.clone()), "lane queue exceeds max_queue")
+        }
+
+        // 2. SingleActiveTurn (lane portion)
+        if (rec.state is .Unlaunched | .Closed | .DoneClaimed) && rec.active_turn != 0u64 {
+            fail inv_err("SingleActiveTurn", .Some(lane_id.clone()), "inactive lifecycle state must have active_turn == 0")
+        }
+        if state.daemon_state == DaemonState.Crashed && rec.active_turn != 0u64 {
+            fail inv_err("SingleActiveTurn", .Some(lane_id.clone()), "lane active_turn must be 0 when daemon is Crashed")
+        }
+
+        // 3. NoSendWhenPausedOrTakenOver
+        if rec.state is .Paused | .HumanTakeover {
+            if rec.active_turn != 0u64 || rec.perm != PermState.None || rec.exec {
+                fail inv_err("NoSendWhenPausedOrTakenOver", .Some(lane_id.clone()), "Paused or HumanTakeover lane must have no active turn, permission, or tool exec")
+            }
+        }
+
+        // 4. VerifiedCloseOnly
+        if rec.state == LaneState.Closed {
+            if !rec.verified || !(rec.close_auth is .Approved | .Timeout) || rec.queue != 0u64 {
+                fail inv_err("VerifiedCloseOnly", .Some(lane_id.clone()), "Closed lane requires verified=true, close_auth in {Approved, Timeout}, and queue=0")
+            }
+        } else {
+            if rec.close_auth != CloseAuth.None {
+                fail inv_err("VerifiedCloseOnly", .Some(lane_id.clone()), "non-Closed lane must have close_auth=None")
+            }
+        }
+        if !(rec.state is .DoneClaimed | .Closed) && rec.verified {
+            fail inv_err("VerifiedCloseOnly", .Some(lane_id.clone()), "only DoneClaimed or Closed lanes may have verified=true")
+        }
+
+        // 5. PermissionBeforeExec
+        if rec.exec {
+            if rec.perm != PermState.Approved || rec.active_turn != 1u64 || rec.state != LaneState.Active || state.daemon_state != DaemonState.Running {
+                fail inv_err("PermissionBeforeExec", .Some(lane_id.clone()), "tool exec requires Approved perm, active_turn=1, Active lane, and Running daemon")
+            }
+        }
+        if (rec.perm is .Pending | .Denied) && rec.exec {
+            fail inv_err("PermissionBeforeExec", .Some(lane_id.clone()), "Pending or Denied permission cannot have exec=true")
+        }
+        if rec.perm != PermState.None {
+            if rec.active_turn != 1u64 || rec.state != LaneState.Active || state.daemon_state != DaemonState.Running {
+                fail inv_err("PermissionBeforeExec", .Some(lane_id.clone()), "non-None perm requires active_turn=1, Active lane, and Running daemon")
+            }
+        }
+
+        // 6. CrashRecoverable (lane portion)
+        if state.daemon_state == DaemonState.Crashed {
+            if rec.active_turn != 0u64 || rec.perm != PermState.None || rec.exec {
+                fail inv_err("CrashRecoverable", .Some(lane_id.clone()), "Crashed daemon must have lane active_turn=0, perm=None, exec=false")
+            }
+        }
+    }
+}

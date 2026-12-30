@@ -1,0 +1,169 @@
+namespace vein_harness
+
+/// Error returned by the serialized per-session turn queue.
+@derive(std.Eq, std.Show)
+pub enum QueueError {
+    QueueFull { session_key: str, max_depth: u64 },
+    NoActiveTurn { session_key: str },
+    ActiveTurnMismatch { expected: u64, got: u64 },
+}
+
+/// One queued inbound turn waiting for serialized FIFO execution.
+@derive(std.Json, std.Eq, std.Show)
+pub struct QueuedTurn {
+    pub seq: u64,
+    pub message_id: str,
+    pub prompt: str,
+}
+
+/// Per-session serialized FIFO turn queue guaranteeing at most one active turn (0 overlap).
+@derive(std.Eq, std.Show)
+pub struct TurnQueue {
+    pub session_key: str,
+    pub max_depth: u64,
+    priv next_seq: u64,
+    priv active: Option<QueuedTurn>,
+    priv items: Vec<QueuedTurn>,
+    priv head: u64,
+    priv max_concurrent: u64,
+    priv completed_count: u64,
+}
+
+/// Creates a new bounded FIFO `TurnQueue` for `session_key`.
+pub fn TurnQueue.new(session_key: str, max_depth: u64 = 64u64) -> TurnQueue {
+    TurnQueue {
+        session_key: session_key.clone(),
+        max_depth,
+        next_seq: 1u64,
+        active: .None,
+        items: [],
+        head: 0u64,
+        max_concurrent: 0u64,
+        completed_count: 0u64,
+    }
+}
+
+/// Returns the number of queued turns waiting to start.
+pub fn TurnQueue.pending_len(q: TurnQueue) -> u64 {
+    if q.items.len() >= q.head {
+        q.items.len() - q.head
+    } else {
+        0u64
+    }
+}
+
+/// Returns true if a turn is currently executing on this session.
+pub fn TurnQueue.has_active_turn(q: TurnQueue) -> bool {
+    q.active.is_some()
+}
+
+/// Returns the currently executing turn, if any.
+pub fn TurnQueue.active_turn(q: TurnQueue) -> Option<QueuedTurn> {
+    q.active.clone()
+}
+
+/// Returns the maximum simultaneous active turns ever observed (always 0 or 1).
+pub fn TurnQueue.max_concurrent_observed(q: TurnQueue) -> u64 {
+    q.max_concurrent
+}
+
+/// Returns the total number of turns completed through this queue.
+pub fn TurnQueue.completed_count(q: TurnQueue) -> u64 {
+    q.completed_count
+}
+
+priv fn compact_if_needed(mut q: TurnQueue) {
+    if q.head == 0u64 {
+        return
+    }
+    if q.head >= q.items.len() {
+        q.items.clear()
+        q.head = 0u64
+        return
+    }
+    if q.head >= 32u64 && q.head * 2u64 >= q.items.len() {
+        let kept: Vec<QueuedTurn> = q.items.slice(q.head, q.items.len())
+        q.items = move kept
+        q.head = 0u64
+    }
+}
+
+/// Enqueues a new inbound message at the back of the FIFO queue and returns its monotonic sequence number.
+pub fn TurnQueue.enqueue(mut q: TurnQueue, message_id: str, prompt: str) -> u64 fails { QueueError } {
+    if q.pending_len() >= q.max_depth {
+        fail QueueError.QueueFull {
+            session_key: q.session_key.clone(),
+            max_depth: q.max_depth,
+        }
+    }
+    let seq: u64 = q.next_seq
+    q.next_seq = q.next_seq + 1u64
+    q.items.push(QueuedTurn {
+        seq,
+        message_id: message_id.clone(),
+        prompt: prompt.clone(),
+    })
+    seq
+}
+
+/// Starts the oldest queued turn if and only if no turn is currently active.
+/// Returns `.None` when a turn is already active or the queue is empty, preventing any overlap.
+pub fn TurnQueue.try_start_next(mut q: TurnQueue) -> Option<QueuedTurn> {
+    if q.active.is_some() || q.pending_len() == 0u64 {
+        return .None
+    }
+    let next_turn: QueuedTurn = q.items[q.head].clone()
+    q.head = q.head + 1u64
+    compact_if_needed(mut q)
+    q.active = .Some(next_turn.clone())
+    if q.max_concurrent < 1u64 {
+        q.max_concurrent = 1u64
+    }
+    .Some(next_turn)
+}
+
+/// Marks the active turn `seq` as finished so the next queued turn can start.
+pub fn TurnQueue.finish_active(mut q: TurnQueue, seq: u64) fails { QueueError } {
+    match q.active {
+        .None => fail QueueError.NoActiveTurn { session_key: q.session_key.clone() },
+        .Some(cur) => {
+            if cur.seq != seq {
+                fail QueueError.ActiveTurnMismatch { expected: cur.seq, got: seq }
+            }
+            q.active = .None
+            q.completed_count = q.completed_count + 1u64
+        },
+    }
+}
+
+/// Cancels and clears any active turn (used on pause, human takeover, or crash recovery),
+/// preserving all remaining queued turns in FIFO order.
+pub fn TurnQueue.cancel_active(mut q: TurnQueue) -> Option<QueuedTurn> {
+    let cur: Option<QueuedTurn> = q.active.clone()
+    q.active = .None
+    cur
+}
+
+/// Drains every currently queued turn strictly serially in FIFO order via `exec_turn`.
+/// Always releases the active slot even if `exec_turn` fails, preserving 0 overlap.
+pub fn TurnQueue.drain_all<R, E>(
+    mut q: TurnQueue,
+    exec_turn: |QueuedTurn| -> R fails E,
+) -> Vec<R> fails E {
+    let results: Vec<R> = []
+    errdefer {
+        let _ = q.cancel_active()
+    }
+    loop {
+        let next_opt: Option<QueuedTurn> = q.try_start_next()
+        let turn: QueuedTurn = match next_opt {
+            .None => break,
+            .Some(t) => t,
+        }
+        let val: R = exec_turn(turn)?
+        q.active = .None
+        q.completed_count = q.completed_count + 1u64
+        results.push(move val)
+    }
+    results
+}

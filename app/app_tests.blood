@@ -1,0 +1,774 @@
+namespace vein
+
+@derive(std.Show)
+priv struct AppTestFail {
+    msg: str,
+}
+
+priv fn write_executable_script(path: str, content: str) needs { std.sys.Fs, std.sys.Process } fails { AppTestFail } {
+    std.sys.Fs.write(path, std.bytes.of_str(content)) catch {
+        e => fail AppTestFail { msg: "write script ${path} failed: ${e}" }
+    }
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail AppTestFail { msg: "chmod +x ${path} failed: ${e}" }
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0u8 } => (),
+        _ => fail AppTestFail { msg: "chmod +x ${path} exited non-zero: ${out.stderr}" },
+    }
+}
+
+priv fn run_tla_blood_verify(cfg_path: str, trace_path: str) -> str needs { std.sys.Process } fails { AppTestFail } {
+    let cmd = std.sys.command("/Users/dnp-jidohyun/Developer/tla-blood/tla-blood")
+    std.sys.arg(mut cmd, "/Users/dnp-jidohyun/Developer/vein/spec/Vein.tla")
+    std.sys.arg(mut cmd, "-config")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "-trace")
+    std.sys.arg(mut cmd, trace_path)
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail AppTestFail { msg: "tla-blood io error: ${e}" }
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0u8 } => out.stdout,
+        _ => fail AppTestFail { msg: "tla-blood rejected trace: stdout=${out.stdout} stderr=${out.stderr}" },
+    }
+}
+
+priv fn mock_acp_script_body() -> str {
+    let b = std.bytes.Bytes.with_capacity(2_048u64)
+    b.push_str("#!/bin/sh\n")
+    b.push_str("while IFS= read -r line; do\n")
+    b.push_str("  case \"$$line\" in\n")
+    b.push_str("    *'\"method\":\"initialize\"'*)\n")
+    b.push_str("      id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}}},\"agentInfo\":{\"name\":\"mock-acp\",\"version\":\"0.1.0\"}}}\\n' \"$$id\"\n")
+    b.push_str("      ;;\n")
+    b.push_str("    *'\"method\":\"session/new\"'*)\n")
+    b.push_str("      id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"acp-sess-42\",\"configOptions\":[{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"medium\"}]}}\\n' \"$$id\"\n")
+    b.push_str("      ;;\n")
+    b.push_str("    *'\"method\":\"session/resume\"'*)\n")
+    b.push_str("      id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"medium\"}]}}\\n' \"$$id\"\n")
+    b.push_str("      ;;\n")
+    b.push_str("    *'\"method\":\"session/set_config_option\"'*)\n")
+    b.push_str("      id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"configOptions\":[{\"id\":\"reasoning_effort\",\"category\":\"thought_level\",\"currentValue\":\"high\"}]}}\\n' \"$$id\"\n")
+    b.push_str("      ;;\n")
+    b.push_str("    *'\"method\":\"session/prompt\"'*)\n")
+    b.push_str("      id=$$(printf '%s' \"$$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n")
+    // Emit tool_call BEFORE session/request_permission to exercise pre-permission ordering!
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tc-1\",\"title\":\"edit_file\",\"kind\":\"edit\",\"status\":\"pending\"}}}\\n'\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"acp-sess-42\",\"toolCall\":{\"toolCallId\":\"tc-1\",\"title\":\"edit_file\",\"kind\":\"edit\"},\"options\":[{\"optionId\":\"allow-1\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"deny-1\",\"name\":\"Reject once\",\"kind\":\"reject_once\"}]}}\\n'\n")
+    b.push_str("      IFS= read -r perm_reply\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tc-1\",\"title\":\"edit_file\",\"kind\":\"edit\",\"status\":\"completed\"}}}\\n'\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"acp-sess-42\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"acp-ok|sock=%s\"}}}}\\n' \"$$VEIN_SOCKET\"\n")
+    b.push_str("      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"stopReason\":\"end_turn\"}}\\n' \"$$id\"\n")
+    b.push_str("      ;;\n")
+    b.push_str("  esac\n")
+    b.push_str("done\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn on_permission_script_body() -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("#!/bin/sh\n")
+    b.push_str("payload=$$(cat)\n")
+    b.push_str("case \"$$payload\" in\n")
+    b.push_str("  *\"rm_rf\"*)\n")
+    b.push_str("    printf '{\"decision\":\"deny\",\"reason\":\"destructive tool blocked\"}\\n'\n")
+    b.push_str("    ;;\n")
+    b.push_str("  *)\n")
+    b.push_str("    printf '{\"decision\":\"allow\",\"reason\":\"approved by policy hook\"}\\n'\n")
+    b.push_str("    ;;\n")
+    b.push_str("esac\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn verify_done_script_body() -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("#!/bin/sh\n")
+    b.push_str("payload=$$(cat)\n")
+    b.push_str("case \"$$payload\" in\n")
+    b.push_str("  *\"FAIL_HOOK\"*)\n")
+    b.push_str("    printf 'missing test evidence\\n' >&2\n")
+    b.push_str("    exit 2\n")
+    b.push_str("    ;;\n")
+    b.push_str("  *)\n")
+    b.push_str("    printf 'verified ok\\n'\n")
+    b.push_str("    exit 0\n")
+    b.push_str("    ;;\n")
+    b.push_str("esac\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn pre_post_script_body() -> str {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("#!/bin/sh\n")
+    b.push_str("payload=$$(cat)\n")
+    b.push_str("case \"$$payload\" in\n")
+    b.push_str("  *\"FORBIDDEN_SECRET\"*)\n")
+    b.push_str("    printf 'secret pattern rejected\\n' >&2\n")
+    b.push_str("    exit 1\n")
+    b.push_str("    ;;\n")
+    b.push_str("  *\"raw:hello\"*)\n")
+    b.push_str("    printf '{\"text\":\"[clean] hello\"}\\n'\n")
+    b.push_str("    exit 0\n")
+    b.push_str("    ;;\n")
+    b.push_str("  *)\n")
+    b.push_str("    exit 0\n")
+    b.push_str("    ;;\n")
+    b.push_str("esac\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// ============================================================================
+// 1. CLI Parser Tests
+// ============================================================================
+
+test "cli parser handles all subcommands, flags, inline equals, and errors" {
+    assert parse_cli_args([])? == CliCommand.Help
+    assert parse_cli_args(["help"])? == CliCommand.Help
+    assert parse_cli_args(["version"])? == CliCommand.Version
+    assert parse_cli_args(["--version"])? == CliCommand.Version
+    assert parse_cli_args(["-V"])? == CliCommand.Version
+
+    assert parse_cli_args(["init"])? == CliCommand.Init {
+        format: "toml",
+        out_path: .None,
+        force: false,
+    }
+    assert parse_cli_args(["init", "--format=json", "--out", "/tmp/vein.json", "--force"])? == CliCommand.Init {
+        format: "json",
+        out_path: .Some("/tmp/vein.json"),
+        force: true,
+    }
+
+    assert parse_cli_args(["config", "check", "--config", "custom.toml"])? == CliCommand.ConfigCheck {
+        config_path: .Some("custom.toml"),
+    }
+
+    assert parse_cli_args([
+        "verify-trace",
+        "--journal",
+        ".vein/journal.ndjson",
+        "--spec",
+        "spec/Vein.tla",
+        "--tla-blood",
+        "/usr/local/bin/tla-blood",
+        "--out-dir",
+        "/tmp/trace-out",
+        "--export-only",
+    ])? == CliCommand.VerifyTrace {
+        journal_path: ".vein/journal.ndjson",
+        spec_path: "spec/Vein.tla",
+        tla_blood_path: .Some("/usr/local/bin/tla-blood"),
+        out_dir: .Some("/tmp/trace-out"),
+        export_only: true,
+    }
+
+    assert parse_cli_args(["daemon", "--config", "vein.toml", "--socket", "/tmp/v.sock", "--dry-run", "--once"])? == CliCommand.Daemon {
+        config_path: .Some("vein.toml"),
+        socket_path: .Some("/tmp/v.sock"),
+        dry_run: true,
+        once: true,
+    }
+
+    assert parse_cli_args(["mcp", "--socket=/tmp/m.sock"])? == CliCommand.Mcp {
+        config_path: .None,
+        socket_path: .Some("/tmp/m.sock"),
+    }
+
+    assert parse_cli_args(["health", "-s", "/tmp/h.sock"])? == CliCommand.Health {
+        config_path: .None,
+        socket_path: .Some("/tmp/h.sock"),
+    }
+
+    assert parse_cli_args([
+        "lane",
+        "launch",
+        "--id",
+        "lane-auth",
+        "--harness",
+        "agy",
+        "--cwd",
+        "/work/repo",
+        "--thread",
+        "t-100",
+        "--channel",
+        "C123",
+        "--brief",
+        "fix login",
+        "--model",
+        "gemini-4-neon",
+        "--thought",
+        "high",
+        "--mode",
+        "default",
+        "--profile",
+        "workspace_write",
+    ])? == CliCommand.LaneLaunch {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "lane-auth",
+        harness: "agy",
+        cwd: "/work/repo",
+        thread_id: "t-100",
+        channel_id: "C123",
+        brief: "fix login",
+        model: "gemini-4-neon",
+        thought_level: "high",
+        mode: "default",
+        permission_profile: "workspace_write",
+    }
+
+    assert parse_cli_args(["lane", "send", "--id", "l1", "--text", "hello"])? == CliCommand.LaneSend {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "l1",
+        text: "hello",
+    }
+    assert parse_cli_args(["lane", "status"])? == CliCommand.LaneStatus {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: .None,
+    }
+    assert parse_cli_args(["lane", "status", "--id", "l1"])? == CliCommand.LaneStatus {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: .Some("l1"),
+    }
+    assert parse_cli_args(["lane", "pause", "--id", "l1", "--reason", "check"])? == CliCommand.LanePause {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "l1",
+        reason: "check",
+    }
+    assert parse_cli_args(["lane", "resume", "--id", "l1", "--reason", "go"])? == CliCommand.LaneResume {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "l1",
+        reason: "go",
+    }
+    assert parse_cli_args(["lane", "takeover", "--id", "l1", "--reason", "manual"])? == CliCommand.LaneTakeover {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "l1",
+        reason: "manual",
+    }
+    assert parse_cli_args(["lane", "claim-done", "--id", "l1", "--evidence", "tests pass"])? == CliCommand.LaneClaimDone {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "l1",
+        evidence: "tests pass",
+    }
+    assert parse_cli_args(["lane", "object-done", "--id", "l1", "--reason", "missing docs"])? == CliCommand.LaneObjectDone {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "l1",
+        reason: "missing docs",
+    }
+    assert parse_cli_args(["lane", "close", "--id", "l1", "--note", "shipped"])? == CliCommand.LaneClose {
+        config_path: .None,
+        socket_path: .None,
+        lane_id: "l1",
+        note: "shipped",
+    }
+    assert parse_cli_args(["reply", "--channel", "C1", "--thread", "t1", "--text", "done", "--lane", "l1"])? == CliCommand.Reply {
+        config_path: .None,
+        socket_path: .None,
+        channel_id: "C1",
+        thread_id: "t1",
+        text: "done",
+        lane_id: "l1",
+    }
+
+    // Error cases
+    let bad_cmd: Result<CliCommand, CliError> = try { parse_cli_args(["bogus"])? }
+    assert bad_cmd is .Err(CliError.UnknownCommand { .. })
+
+    let bad_fmt: Result<CliCommand, CliError> = try { parse_cli_args(["init", "--format", "yaml"])? }
+    assert bad_fmt is .Err(CliError.InvalidValue { .. })
+
+    let missing_id: Result<CliCommand, CliError> = try { parse_cli_args(["lane", "send", "--text", "hi"])? }
+    assert missing_id is .Err(CliError.MissingFlag { .. })
+}
+
+// ============================================================================
+// 2. Starter Config Generation & Validation Tests (TOML + JSON)
+// ============================================================================
+
+test "vein init starter TOML and JSON configs parse and validate cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "vinit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let toml_path = tmp.join("vein.toml")?
+        let json_path = tmp.join("vein.json")?
+        std.sys.Fs.write(toml_path, std.bytes.of_str(generate_starter_config_toml()))?
+        std.sys.Fs.write(json_path, std.bytes.of_str(generate_starter_config_json()))?
+
+        let cfg_toml = vein_journal.load_config_file(toml_path)?
+        vein_core.validate_config(cfg_toml)?
+        assert cfg_toml.harnesses.len() == 4u64
+        assert cfg_toml.channels.len() == 2u64
+        assert cfg_toml.permissions.len() == 4u64
+        assert cfg_toml.find_harness("agy").is_some()
+        assert cfg_toml.find_harness("claude").is_some()
+        assert cfg_toml.find_harness("codex").is_some()
+        assert cfg_toml.find_harness("omo").is_some()
+        assert cfg_toml.find_permission_policy("read_only").is_some()
+        assert cfg_toml.find_permission_policy("workspace_write").is_some()
+        assert cfg_toml.find_permission_policy("ask_owner").is_some()
+        assert cfg_toml.find_permission_policy("lead-readonly").is_some()
+
+        let cfg_json = vein_journal.load_config_file(json_path)?
+        vein_core.validate_config(cfg_json)?
+        assert cfg_json.harnesses.len() == 4u64
+        assert cfg_json.channels.len() == 2u64
+        assert cfg_json.permissions.len() == 4u64
+        assert cfg_json.lead.harness == "agy"
+        assert cfg_json.lead.permission_profile == "lead-readonly"
+    }
+}
+
+priv fn rpc_call(
+    server: vein_ipc.IpcServer,
+    mut daemon: VeinDaemon,
+    client: vein_ipc.IpcClient,
+    req: vein_ipc.IpcRequest,
+) -> vein_ipc.IpcResponse
+    needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix }
+    fails { AppTestFail } {
+    let ex = client.begin(req) catch {
+        e => fail AppTestFail { msg: "ipc begin failed: ${e.describe()}" }
+    }
+    let conn_res: Result<vein_ipc.IpcConnection, vein_ipc.IpcError> = try {
+        server.accept_request()?
+    }
+    match move conn_res {
+        .Ok(conn) => {
+            let decoded = conn.request.clone()
+            let resp = daemon.handle_ipc_request(decoded)
+            let rep_res: Result<(), vein_ipc.IpcError> = try {
+                vein_ipc.IpcConnection.reply(move conn, resp)?
+            }
+            match rep_res {
+                .Ok(()) => {
+                    vein_ipc.IpcClientExchange.finish(move ex) catch {
+                        e => fail AppTestFail { msg: "ipc finish failed: ${e.describe()}" }
+                    }
+                },
+                .Err(e) => {
+                    vein_ipc.IpcClientExchange.abort(move ex)
+                    fail AppTestFail { msg: "ipc reply failed: ${e.describe()}" }
+                },
+            }
+        },
+        .Err(e) => {
+            vein_ipc.IpcClientExchange.abort(move ex)
+            fail AppTestFail { msg: "ipc accept failed: ${e.describe()}" }
+        },
+    }
+}
+
+// ============================================================================
+// 3. Full Daemon Lifecycle E2E Test + Unix IPC + Mock ACP + Real /bin/sh Hooks
+//    + Crash Replay + Live tla-blood -trace
+// ============================================================================
+
+test "full daemon lifecycle E2E over Unix socket with ACP mock, real hooks, crash replay, and tla-blood -trace" {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "ve2e")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let data_dir = tmp.join("data")?
+        let work_dir = tmp.join("work")?
+        std.sys.Fs.make_dir_all(work_dir)?
+        let sock_path = tmp.join("d.sock")?
+
+        let mock_acp_path = tmp.join("mock-acp.sh")?
+        let on_perm_path = tmp.join("on-permission.sh")?
+        let verify_done_path = tmp.join("verify-done.sh")?
+        let pre_post_path = tmp.join("pre-post.sh")?
+
+        write_executable_script(mock_acp_path, mock_acp_script_body())?
+        write_executable_script(on_perm_path, on_permission_script_body())?
+        write_executable_script(verify_done_path, verify_done_script_body())?
+        write_executable_script(pre_post_path, pre_post_script_body())?
+
+        let cfg = vein_core.VeinConfig {
+            socket_path: sock_path.clone(),
+            data_dir: data_dir.clone(),
+            max_queue: 8u64,
+            idle_timeout_secs: 60u64,
+            objection_window_secs: 300u64,
+            lead: vein_core.LeadConfig {
+                harness: "mock-acp",
+                cwd: work_dir.clone(),
+                permission_profile: "workspace_write",
+            },
+            harnesses: [
+                vein_core.HarnessConfig {
+                    name: "mock-acp",
+                    kind: "acp",
+                    command: mock_acp_path.clone(),
+                    args: [],
+                    thought_level: "high",
+                    idle_timeout_secs: 30u64,
+                },
+            ],
+            channels: [],
+            permissions: [
+                vein_core.PermissionPolicy {
+                    profile: "workspace_write",
+                    role: "worker",
+                    default_decision: "allow",
+                    allow_tools: ["edit_file", "read_file"],
+                    deny_tools: ["rm_rf"],
+                    ask_tools: [],
+                },
+            ],
+            hooks: vein_core.HooksConfig {
+                verify_done: .Some(vein_core.HookSpec {
+                    command: verify_done_path.clone(),
+                    args: [],
+                    timeout_ms: 10_000u64,
+                }),
+                pre_post: .Some(vein_core.HookSpec {
+                    command: pre_post_path.clone(),
+                    args: [],
+                    timeout_ms: 10_000u64,
+                }),
+                on_permission: .Some(vein_core.HookSpec {
+                    command: on_perm_path.clone(),
+                    args: [],
+                    timeout_ms: 10_000u64,
+                }),
+            },
+        }
+        vein_core.validate_config(cfg)?
+
+        // Start real VeinDaemon + real 0o600 Unix socket IpcServer
+        let daemon = VeinDaemon.start(cfg, sock_path, true) catch {
+            e => fail AppTestFail { msg: "daemon start failed: ${e.describe()}" }
+        }
+        let server = vein_ipc.IpcServer.bind(sock_path) catch {
+            e => fail AppTestFail { msg: "ipc bind failed: ${e.describe()}" }
+        }
+        defer vein_ipc.IpcServer.close(move server)
+        let client = vein_ipc.IpcClient.new(sock_path)
+
+        // 1. Health check
+        let r1 = rpc_call(server, mut daemon, client, .DaemonHealth(vein_ipc.DaemonHealthArgs {}))?
+        assert r1.ok
+        assert r1.result_json.contains("\"status\":\"ok\"")
+
+        // 2. Launch lane-e2e with brief -> ACP turn + pre-perm tool_call + on_permission hook + VEIN_SOCKET
+        let r2 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LaneLaunch(vein_ipc.LaneLaunchArgs {
+                lane_id: "lane-e2e",
+                harness: "mock-acp",
+                cwd: work_dir.clone(),
+                thread_id: "th-1",
+                channel_id: "C1",
+                brief: "implement feature",
+                permission_profile: "workspace_write",
+            }),
+        )?
+        assert r2.ok
+        assert r2.result_json.contains("\"session_id\":\"acp-sess-42\"")
+        assert r2.result_json.contains("acp-ok|sock=${sock_path}")
+
+        // 3. Query status
+        let r3 = rpc_call(server, mut daemon, client, .LaneStatus(vein_ipc.LaneStatusArgs { lane_id: .Some("lane-e2e") }))?
+        assert r3.ok
+        assert r3.result_json.contains("\"state\":\"Active\"")
+        assert r3.result_json.contains("\"session_id\":\"acp-sess-42\"")
+        assert r3.result_json.contains("\"exec\":false")
+
+        // 4. Pause lane
+        let r4 = rpc_call(server, mut daemon, client, .LanePause(vein_ipc.LanePauseArgs { lane_id: "lane-e2e", reason: "review" }))?
+        assert r4.ok
+        assert r4.result_json.contains("\"state\":\"Paused\"")
+
+        // 5. lane_send blocked while paused
+        let r5 = rpc_call(server, mut daemon, client, .LaneSend(vein_ipc.LaneSendArgs { lane_id: "lane-e2e", text: "should block" }))?
+        assert !r5.ok
+        assert r5.error_code == "lane_paused"
+
+        // 6. State-aware lane_resume (Paused -> ResumeLane)
+        let r6 = rpc_call(server, mut daemon, client, .LaneResume(vein_ipc.LaneResumeArgs { lane_id: "lane-e2e", reason: "continue" }))?
+        assert r6.ok
+        assert r6.result_json.contains("\"action\":\"ResumeLane\"")
+        assert r6.result_json.contains("\"state\":\"Active\"")
+
+        // 7. Human takeover via LanePause encoded takeover prefix
+        let r7 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LanePause(vein_ipc.LanePauseArgs {
+                lane_id: "lane-e2e",
+                reason: "${TAKEOVER_REASON_PREFIX}human debugging",
+            }),
+        )?
+        assert r7.ok
+        assert r7.result_json.contains("\"action\":\"HumanTakeover\"")
+        assert r7.result_json.contains("\"state\":\"HumanTakeover\"")
+
+        // 8. lane_send blocked while under HumanTakeover
+        let r8 = rpc_call(server, mut daemon, client, .LaneSend(vein_ipc.LaneSendArgs { lane_id: "lane-e2e", text: "blocked takeover" }))?
+        assert !r8.ok
+        assert r8.error_code == "lane_taken_over"
+
+        // 9. State-aware lane_resume (HumanTakeover -> HandBackToDaemon)
+        let r9 = rpc_call(server, mut daemon, client, .LaneResume(vein_ipc.LaneResumeArgs { lane_id: "lane-e2e", reason: "back to daemon" }))?
+        assert r9.ok
+        assert r9.result_json.contains("\"action\":\"HandBackToDaemon\"")
+        assert r9.result_json.contains("\"state\":\"Active\"")
+
+        // 10. pre_post hook rejects secret cleanly without crashing daemon
+        let r10 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .MessengerReply(vein_ipc.MessengerReplyArgs {
+                channel_id: "C1",
+                thread_id: "th-1",
+                text: "leak FORBIDDEN_SECRET here",
+                lane_id: "lane-e2e",
+            }),
+        )?
+        assert !r10.ok
+        assert r10.error_code == "pre_post_rejected"
+
+        // 11. pre_post hook rewrites text cleanly
+        let r11 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .MessengerReply(vein_ipc.MessengerReplyArgs {
+                channel_id: "C1",
+                thread_id: "th-1",
+                text: "raw:hello",
+                lane_id: "lane-e2e",
+            }),
+        )?
+        assert r11.ok
+        assert r11.result_json.contains("\"[clean] hello\"")
+        assert r11.result_json.contains("\"transformed\":true")
+
+        // 12. lane_claim_done with failing verify_done hook -> BLOCKED!
+        let r12 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LaneClaimDone(vein_ipc.LaneClaimDoneArgs {
+                lane_id: "lane-e2e",
+                evidence: "FAIL_HOOK incomplete",
+            }),
+        )?
+        assert !r12.ok
+        assert r12.error_code == "verify_done_failed"
+
+        // 13. lane_close after failed verify_done -> BLOCKED!
+        let r13 = rpc_call(server, mut daemon, client, .LaneClose(vein_ipc.LaneCloseArgs { lane_id: "lane-e2e", note: "premature" }))?
+        assert !r13.ok
+        assert r13.error_code == "invalid_transition"
+
+        // 14. lane_claim_done with passing verify_done hook -> DoneClaimed + verified
+        let r14 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LaneClaimDone(vein_ipc.LaneClaimDoneArgs {
+                lane_id: "lane-e2e",
+                evidence: "all tests green",
+            }),
+        )?
+        assert r14.ok
+        assert r14.result_json.contains("\"verified\":true")
+        assert r14.result_json.contains("\"state\":\"DoneClaimed\"")
+
+        // 15. lane_object_done returns lane to Active
+        let r15 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LaneObjectDone(vein_ipc.LaneObjectDoneArgs {
+                lane_id: "lane-e2e",
+                reason: "check edge case",
+            }),
+        )?
+        assert r15.ok
+        assert r15.result_json.contains("\"state\":\"Active\"")
+
+        // 16. Second lane_claim_done passes
+        let r16 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LaneClaimDone(vein_ipc.LaneClaimDoneArgs {
+                lane_id: "lane-e2e",
+                evidence: "edge case verified",
+            }),
+        )?
+        assert r16.ok
+        assert r16.result_json.contains("\"verified\":true")
+
+        // 17. lane_close succeeds (ApproveClose)
+        let r17 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LaneClose(vein_ipc.LaneCloseArgs {
+                lane_id: "lane-e2e",
+                note: "shipped",
+            }),
+        )?
+        assert r17.ok
+        assert r17.result_json.contains("\"action\":\"ApproveClose\"")
+        assert r17.result_json.contains("\"state\":\"Closed\"")
+
+        // 18. Launch second lane (lane-crash) with ACP turn so its session_id persists before simulated crash
+        let r18 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LaneLaunch(vein_ipc.LaneLaunchArgs {
+                lane_id: "lane-crash",
+                harness: "mock-acp",
+                cwd: work_dir.clone(),
+                thread_id: "th-2",
+                channel_id: "C1",
+                brief: "in-flight work",
+                permission_profile: "workspace_write",
+            }),
+        )?
+        assert r18.ok
+        assert r18.result_json.contains("\"session_id\":\"acp-sess-42\"")
+
+        // 19. Pause lane-crash and enqueue an inbound thread message BEFORE crash (verifies zero lost queued turns!)
+        let r19 = rpc_call(
+            server,
+            mut daemon,
+            client,
+            .LanePause(vein_ipc.LanePauseArgs { lane_id: "lane-crash", reason: "pause before crash" }),
+        )?
+        assert r19.ok
+        assert r19.result_json.contains("\"state\":\"Paused\"")
+
+        let queued_pre_crash = vein_channel.InboundEvent.Message {
+            event_id: "EvQueuedPreCrash",
+            platform: vein_channel.Platform.Slack,
+            channel_id: "C1",
+            thread_id: "th-2",
+            message_id: "1700.0",
+            user_id: "U_OWNER",
+            text: "queued while paused before crash",
+            is_mention: false,
+            is_dm: false,
+        }
+        assert daemon.handle_channel_event(queued_pre_crash)
+        if daemon.state.lanes.get_view("lane-crash") is .Some(pre_rec) {
+            assert pre_rec.state == vein_core.LaneState.Paused
+            assert pre_rec.queue == 1u64
+            assert pre_rec.active_turn == 0u64
+        } else {
+            fail AppTestFail { msg: "lane-crash missing before crash" }
+        }
+
+        // Simulate daemon crash + restart recovery and verify metadata, session_id, AND queued prompt survive!
+        let restarted = VeinDaemon.start(cfg, sock_path, true) catch {
+            e => fail AppTestFail { msg: "restart failed: ${e.describe()}" }
+        }
+        assert restarted.state.daemon_state == vein_core.DaemonState.Running
+        let .Some(rec_e2e) = restarted.state.lanes.get_view("lane-e2e") else {
+            fail AppTestFail { msg: "lane-e2e missing after crash recovery" }
+        }
+        assert rec_e2e.state == vein_core.LaneState.Closed
+        assert rec_e2e.close_auth == vein_core.CloseAuth.Approved
+        assert rec_e2e.verified
+        assert rec_e2e.session_id == "acp-sess-42"
+
+        let .Some(rec_crash) = restarted.state.lanes.get_view("lane-crash") else {
+            fail AppTestFail { msg: "lane-crash missing after crash recovery" }
+        }
+        assert rec_crash.state == vein_core.LaneState.Paused
+        assert rec_crash.queue == 1u64
+        assert rec_crash.session_id == "acp-sess-42"
+        assert rec_crash.harness == "mock-acp"
+        assert rec_crash.cwd == work_dir
+        assert rec_crash.channel_id == "C1"
+        assert rec_crash.thread_id == "th-2"
+        if restarted.lane_queues.get_view("lane-crash") is .Some(q_after) {
+            assert q_after.pending_len() == 1u64
+        } else {
+            fail AppTestFail { msg: "lane-crash queue missing after recovery" }
+        }
+
+        // Resume lane-crash after crash recovery -> drains persisted queued prompt to 0 and runs ACP turn!
+        let resume_after = restarted.handle_ipc_request(
+            .LaneResume(vein_ipc.LaneResumeArgs { lane_id: "lane-crash", reason: "resume after crash" }),
+        )
+        assert resume_after.ok
+        assert resume_after.result_json.contains("\"action\":\"ResumeLane\"")
+        assert resume_after.result_json.contains("acp-ok|sock=${sock_path}")
+        if restarted.state.lanes.get_view("lane-crash") is .Some(after_drain) {
+            assert after_drain.state == vein_core.LaneState.Active
+            assert after_drain.queue == 0u64
+            assert after_drain.active_turn == 0u64
+        } else {
+            fail AppTestFail { msg: "lane-crash missing after post-crash resume" }
+        }
+
+        // Channel event routing & deduplication on restarted daemon
+        let inbound_msg = vein_channel.InboundEvent.Message {
+            event_id: "EvDup1",
+            platform: vein_channel.Platform.Slack,
+            channel_id: "C1",
+            thread_id: "th-2",
+            message_id: "1700.1",
+            user_id: "U_OWNER",
+            text: "follow up after crash",
+            is_mention: false,
+            is_dm: false,
+        }
+        assert restarted.handle_channel_event(inbound_msg)
+        assert !restarted.handle_channel_event(inbound_msg)
+        assert restarted.dry_run_replies.len() == 1u64
+
+        let approval_ev = vein_channel.InboundEvent.ApprovalAction {
+            event_id: "EvApprove1",
+            platform: vein_channel.Platform.Slack,
+            channel_id: "C1",
+            thread_id: "th-2",
+            user_id: "U_OWNER",
+            request_id: "req-99",
+            approved: true,
+        }
+        assert restarted.handle_channel_event(approval_ev)
+        assert restarted.pending_approvals.lookup("req-99") == .Some(.Some(true))
+
+        // Export backfilled TLA+ trace + .cfg and verify with live tla-blood -trace!
+        let export_trace = tmp.join("exported.ndjson")?
+        let export_cfg = tmp.join("exported.cfg")?
+        let summary = vein_journal.export_tla_trace(restarted.journal_path, export_trace, export_cfg)?
+        assert summary.steps >= 25u64
+        assert summary.lanes.len() == 2u64
+
+        let tla_stdout = run_tla_blood_verify(export_cfg, export_trace)?
+        assert tla_stdout.contains("Trace validation completed.")
+    }
+}

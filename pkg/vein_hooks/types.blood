@@ -1,0 +1,96 @@
+namespace vein_hooks
+
+/// Typed execution error returned by the low-level hook command runner.
+@derive(std.Eq, std.Show)
+pub enum HookError {
+    EmptyCommand,
+    SpawnFailed { message: str },
+    IoFailed { message: str },
+    TimedOut { timeout_ms: u64 },
+}
+
+/// Raw result of executing a single deterministic hook command.
+@derive(std.Eq, std.Show)
+pub struct HookExecResult {
+    pub exit_code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    pub elapsed_ms: u64,
+}
+
+/// JSON stdin payload passed to the `verify_done` hook.
+@derive(std.Json, std.Eq, std.Show)
+pub struct VerifyDoneRequest {
+    pub lane_id: str,
+    pub summary: str,
+    pub cwd: str,
+    pub artifacts: Vec<str> = [],
+}
+
+/// Deterministic outcome of `run_verify_done`.
+/// Any non-zero exit, timeout, or spawn failure returns `Failed` and blocks lane close.
+@derive(std.Json, std.Eq, std.Show)
+pub enum VerifyDoneOutcome {
+    Passed { stdout: str },
+    Failed { reason: str, exit_code: i32, stderr: str },
+}
+
+/// Single ACP permission option forwarded to the `on_permission` hook.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PermissionOptionInfo {
+    pub option_id: str,
+    pub kind: str,
+    pub name: str,
+}
+
+/// JSON stdin payload passed to the `on_permission` hook.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PermissionHookRequest {
+    pub lane_id: str,
+    pub session_id: str,
+    pub tool_call_id: str,
+    pub tool_name: str,
+    pub kind: str,
+    pub title: str,
+    pub locations: Vec<str> = [],
+    pub raw_input_json: str = "{}",
+    pub options: Vec<PermissionOptionInfo> = [],
+}
+
+/// JSON stdout schema returned by an `on_permission` hook on exit 0.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PermissionHookResponse {
+    pub decision: str,
+    pub reason: str = "",
+}
+
+/// Deterministic fail-closed outcome of `run_on_permission`.
+@derive(std.Json, std.Eq, std.Show)
+pub enum PermissionHookOutcome {
+    Allow { reason: str },
+    Deny { reason: str },
+    Ask { reason: str },
+}
+
+/// JSON stdin payload passed to the `pre_post` hook before sending a messenger reply.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrePostRequest {
+    pub channel_id: str,
+    pub thread_id: str = "",
+    pub lane_id: str = "",
+    pub text: str,
+}
+
+/// Optional JSON stdout schema returned by a `pre_post` hook to rewrite outbound text.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrePostResponse {
+    pub text: str,
+}
+
+/// Deterministic outcome of `run_pre_post`.
+@derive(std.Json, std.Eq, std.Show)
+pub enum PrePostOutcome {
+    Allow { text: str, transformed: bool },
+    Reject { reason: str },
+}

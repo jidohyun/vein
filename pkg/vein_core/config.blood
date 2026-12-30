@@ -45,6 +45,7 @@ pub struct ChannelConfig {
     pub app_token_env: str = "",
     pub bot_user_id: str = "",
     pub allowed_channels: Vec<str> = [],
+    pub allowed_users: Vec<str> = [],
     pub intents: u64 = 37377u64,
 }
 

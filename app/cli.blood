@@ -57,6 +57,11 @@ pub enum CliCommand {
         dry_run: bool,
         once: bool,
     },
+    LeadTurn {
+        config_path: Option<str>,
+        socket_path: Option<str>,
+        session_id: str,
+    },
     Mcp {
         config_path: Option<str>,
         socket_path: Option<str>,
@@ -547,6 +552,27 @@ priv fn parse_reply(args: [str]) -> CliCommand fails { CliError } {
     }
 }
 
+priv fn parse_lead_turn(args: [str]) -> CliCommand fails { CliError } {
+    let config_path: Option<str> = .None
+    let socket_path: Option<str> = .None
+    let session_id: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let (flag, inline_val) = split_eq_flag(args[i])
+        if flag == "--config" || flag == "-c" {
+            config_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--socket" || flag == "-s" {
+            socket_path = .Some(take_flag_value(args, mut i, flag, inline_val)?)
+        } else if flag == "--session" {
+            session_id = take_flag_value(args, mut i, flag, inline_val)?
+        } else {
+            fail CliError.UnknownFlag { flag }
+        }
+        i = i + 1u64
+    }
+    CliCommand.LeadTurn { config_path, socket_path, session_id }
+}
+
 /// Pure CLI argument parser covering every `vein` subcommand and flag.
 pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     if args.is_empty() {
@@ -570,6 +596,9 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     }
     if cmd == "daemon" {
         return parse_daemon(args)?
+    }
+    if cmd == "_lead-turn" {
+        return parse_lead_turn(args)?
     }
     if cmd == "mcp" {
         let (cfg, sock, help) = parse_socket_only(args, 1u64)?

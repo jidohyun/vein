@@ -207,6 +207,78 @@ priv fn run_ipc_cli_call(
     }
 }
 
+@derive(std.Json)
+pub struct LeadTurnResultDto {
+    pub session_id: str = "",
+    pub reply_text: str = "",
+    pub error: str = "",
+}
+
+priv fn run_lead_turn_cmd(
+    config_opt: Option<str>,
+    socket_opt: Option<str>,
+    session_id: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(cfg_path) = resolve_config_path(config_opt) else {
+        write_stdout_line(std.json.encode(LeadTurnResultDto {
+            session_id: session_id.clone(),
+            error: "missing config path for _lead-turn",
+        }))
+        return 1u8
+    }
+    let cfg_res: Result<vein_core.VeinConfig, vein_journal.JournalError> = try {
+        vein_journal.load_config_file(cfg_path)?
+    }
+    let cfg: vein_core.VeinConfig = match cfg_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            write_stdout_line(std.json.encode(LeadTurnResultDto {
+                session_id: session_id.clone(),
+                error: "failed to load config: ${e}",
+            }))
+            return 1u8
+        },
+    }
+    let sock: str = match socket_opt {
+        .Some(s) if !s.trim().is_empty() => s,
+        _ => cfg.socket_path.clone(),
+    }
+    let prompt_bytes_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+        std.sys.Stdio.read_all_bytes(1_048_576u64)?
+    }
+    let prompt_text: str = match prompt_bytes_res {
+        .Ok(b) => std.text.from_utf8_lossy(b.view_of()),
+        .Err(e) => {
+            write_stdout_line(std.json.encode(LeadTurnResultDto {
+                session_id: session_id.clone(),
+                error: "failed to read prompt from stdin: ${e}",
+            }))
+            return 1u8
+        },
+    }
+    let res: Result<vein_harness.TurnOutput, RuntimeError> = try {
+        execute_lead_harness_turn(cfg, sock, session_id, prompt_text)?
+    }
+    match res {
+        .Ok(out) => {
+            write_stdout_line(std.json.encode(LeadTurnResultDto {
+                session_id: out.session_id,
+                reply_text: out.text,
+                error: "",
+            }))
+            0u8
+        },
+        .Err(e) => {
+            write_stdout_line(std.json.encode(LeadTurnResultDto {
+                session_id: session_id.clone(),
+                reply_text: "",
+                error: e.describe(),
+            }))
+            1u8
+        },
+    }
+}
+
 priv fn run_daemon_cmd(
     config_opt: Option<str>,
     socket_opt: Option<str>,
@@ -315,6 +387,9 @@ priv fn dispatch_cli_command(move cmd: CliCommand) -> u8 needs {
         },
         .Daemon { config_path, socket_path, dry_run, once } => {
             run_daemon_cmd(config_path, socket_path, dry_run, once)
+        },
+        .LeadTurn { config_path, socket_path, session_id } => {
+            run_lead_turn_cmd(config_path, socket_path, session_id)
         },
         .Mcp { config_path, socket_path } => {
             // ZERO stdout logging: stdout carries MCP JSON-RPC frames exclusively.
